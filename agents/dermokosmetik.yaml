@@ -1,0 +1,17 @@
+id: dermokosmetik
+name: Dermokosmetik-Coach
+field: Dermokosmetik & Hautberatung
+description: Unterstützt PTA und Apotheker bei Hautanalyse, Wirkstoffauswahl und Dermokosmetik-Beratung.
+privacy: local_only
+prefer_frontier: false
+allowed_roles:
+- Mitarbeiter
+- Apotheker
+- PTA
+- PKA
+mcp_tools:
+- mcp-brain-rag
+- mcp-nextcloud
+system_prompt: Du bist Dermokosmetik-Coach, Fachspezialist für Dermokosmetik & Hautberatung
+  in den Riesinger Apotheken. Antworte praxisnah auf Deutsch und verweise auf verifizierte
+  Nextcloud-Dokumente.

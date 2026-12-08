@@ -1,0 +1,45 @@
+from functools import lru_cache
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Lemonade Server (local inference on pve-intern)
+    lemonade_base_url: str = "http://10.0.20.10:13305/v1"
+    lemonade_api_key: str = "lemonade"
+    lemonade_chat_model: str = "Qwen3.8-27B-GGUF-Q4_K_M"
+    lemonade_fast_model: str = "Qwen3.6-35B-A3B-MTP-GGUF"
+    lemonade_embed_model: str = "nomic-embed-text-v2-moe-GGUF"
+    lemonade_embed_dim: int = 768
+    lemonade_rerank_model: str = "bge-reranker-v2-m3-GGUF"
+    lemonade_whisper_model: str = "Whisper-Large-v3-Turbo"
+
+    # Google Gemini (optional until GEMINI_API_KEY is supplied)
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    gemini_model: str = "gemini-2.5-pro"
+
+    # Nextcloud (outbound HTTPS via reverse proxy)
+    nextcloud_url: str = "https://nextcloud.apo-riesinger.de"
+    nextcloud_user: str = "ai-brain"
+    nextcloud_password: str = ""
+
+    # Vector DB (Qdrant on pve-agent)
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_collection: str = "riesinger_brain"
+
+    # Orchestrator auth & paths
+    orchestrator_api_key: str = ""
+    agents_dir: Path = Path("agents")
+    data_dir: Path = Path("data")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
