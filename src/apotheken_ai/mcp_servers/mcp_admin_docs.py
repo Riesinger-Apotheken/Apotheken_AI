@@ -14,6 +14,7 @@ from apotheken_ai.templates.corporate_docx import (
     render_arbeitsvertrag,
     render_arbeitszeugnis,
     render_din5008_letter,
+    render_stellenbeschreibung,
 )
 from apotheken_ai.templates.master_pptx import fetch_brand_logo
 
@@ -113,6 +114,29 @@ async def create_hr_arbeitszeugnis_impl(
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
     out_path = f"KI-Verwaltung/02_Arbeitszeugnisse-Entwuerfe/{date_prefix}_{clean_slug}.docx"
+    await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
+    return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
+
+
+async def create_hr_stellenbeschreibung_impl(
+    filename_slug: str,
+    branch_key: str,
+    title: str,
+    meta_card: dict[str, str],
+    sections: list[dict[str, Any]],
+) -> dict[str, Any]:
+    nc = NextcloudClient(allow_verwaltung=True)
+    logo = await fetch_brand_logo(nc)
+    docx_bytes = render_stellenbeschreibung(
+        branch_key=branch_key,
+        title=title,
+        meta_card=meta_card,
+        sections=sections,
+        logo_bytes=logo,
+    )
+    date_prefix = dt.date.today().isoformat()
+    clean_slug = slugify(filename_slug or title)
+    out_path = f"KI-Verwaltung/03_Vorlagen-und-Checklisten/{date_prefix}_{clean_slug}.docx"
     await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
     return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import re
+import struct
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -271,8 +273,169 @@ class NextcloudClient:
         return dst_norm
 
 
+def _parse_ole_streams(data: bytes) -> dict[str, bytes]:
+    """Read OLE2 / MS-CFB streams from legacy binary Office files (.doc)."""
+    if data[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        raise ValueError("Keine gültige OLE2-Datei")
+    sec_shift = struct.unpack_from("<H", data, 30)[0]
+    mini_shift = struct.unpack_from("<H", data, 32)[0]
+    sec_size = 1 << sec_shift
+    mini_size = 1 << mini_shift
+    num_fat = struct.unpack_from("<I", data, 44)[0]
+    dir_start = struct.unpack_from("<I", data, 48)[0]
+    mini_cutoff = struct.unpack_from("<I", data, 56)[0]
+    minifat_start = struct.unpack_from("<I", data, 60)[0]
+    num_minifat = struct.unpack_from("<I", data, 64)[0]
+    difat_start = struct.unpack_from("<I", data, 68)[0]
+    num_difat = struct.unpack_from("<I", data, 72)[0]
+
+    def sec_offset(sid: int) -> int:
+        return (sid + 1) * sec_size
+
+    difat = list(struct.unpack_from("<109I", data, 76))
+    cur = difat_start
+    for _ in range(num_difat):
+        if cur >= 0xFFFFFFFE:
+            break
+        off = sec_offset(cur)
+        entries = struct.unpack_from(f"<{sec_size // 4}I", data, off)
+        difat.extend(entries[:-1])
+        cur = entries[-1]
+    difat = [x for x in difat if x < 0xFFFFFFFE][:num_fat]
+
+    fat: list[int] = []
+    for fsid in difat:
+        off = sec_offset(fsid)
+        fat.extend(struct.unpack_from(f"<{sec_size // 4}I", data, off))
+
+    def read_chain(start_sid: int) -> bytes:
+        out = bytearray()
+        sid = start_sid
+        seen: set[int] = set()
+        while sid < 0xFFFFFFFE and sid not in seen and sid < len(fat):
+            seen.add(sid)
+            off = sec_offset(sid)
+            out.extend(data[off : off + sec_size])
+            sid = fat[sid]
+        return bytes(out)
+
+    dir_bytes = read_chain(dir_start)
+    minifat_bytes = (
+        read_chain(minifat_start) if num_minifat and minifat_start < 0xFFFFFFFE else b""
+    )
+    minifat = (
+        list(struct.unpack_from(f"<{len(minifat_bytes) // 4}I", minifat_bytes))
+        if minifat_bytes
+        else []
+    )
+
+    dir_entries: list[tuple[str, int, int, int]] = []
+    for off in range(0, len(dir_bytes), 128):
+        chunk = dir_bytes[off : off + 128]
+        if len(chunk) < 128:
+            break
+        name_len = struct.unpack_from("<H", chunk, 64)[0]
+        obj_type = chunk[66]
+        if obj_type == 0 or name_len < 2:
+            continue
+        name = chunk[: name_len - 2].decode("utf-16le", errors="ignore")
+        start_sid = struct.unpack_from("<I", chunk, 116)[0]
+        size = struct.unpack_from("<I", chunk, 120)[0]
+        dir_entries.append((name, obj_type, start_sid, size))
+
+    mini_stream = b""
+    for _, obj_type, start_sid, size in dir_entries:
+        if obj_type == 5:
+            mini_stream = read_chain(start_sid)[:size]
+            break
+
+    def read_mini_chain(start_sid: int, size: int) -> bytes:
+        out = bytearray()
+        sid = start_sid
+        seen: set[int] = set()
+        while sid < 0xFFFFFFFE and sid not in seen and len(out) < size:
+            seen.add(sid)
+            off = sid * mini_size
+            out.extend(mini_stream[off : off + mini_size])
+            sid = minifat[sid] if sid < len(minifat) else 0xFFFFFFFE
+        return bytes(out[:size])
+
+    streams: dict[str, bytes] = {}
+    for name, obj_type, start_sid, size in dir_entries:
+        if obj_type == 2:
+            if size < mini_cutoff and mini_stream:
+                streams[name] = read_mini_chain(start_sid, size)
+            else:
+                streams[name] = read_chain(start_sid)[:size]
+    return streams
+
+
+def extract_word97_doc_text(raw: bytes) -> str:
+    """Extract clean text from Word 97-2003 (.doc) via FIB/CLX piece table, with fallback."""
+    try:
+        streams = _parse_ole_streams(raw)
+        wdoc = streams["WordDocument"]
+        flags = struct.unpack_from("<H", wdoc, 0x000A)[0]
+        tbl_name = "1Table" if (flags & 0x0200) else "0Table"
+        tbl = streams[tbl_name]
+        fc_clx, lcb_clx = struct.unpack_from("<II", wdoc, 0x01A2)
+        clx = tbl[fc_clx : fc_clx + lcb_clx]
+        pos = 0
+        while pos < len(clx) and clx[pos] == 0x01:
+            cb = struct.unpack_from("<H", clx, pos + 1)[0]
+            pos += 3 + cb
+        if pos >= len(clx) or clx[pos] != 0x02:
+            raise ValueError("Missing Pcdt in CLX")
+        lcb = struct.unpack_from("<I", clx, pos + 1)[0]
+        plc = clx[pos + 5 : pos + 5 + lcb]
+        n = (lcb - 4) // 12
+        cps = [struct.unpack_from("<I", plc, i * 4)[0] for i in range(n + 1)]
+        pieces: list[str] = []
+        pcd_base = (n + 1) * 4
+        for i in range(n):
+            fc_raw = struct.unpack_from("<I", plc, pcd_base + i * 8 + 2)[0]
+            is_ansi = bool(fc_raw & 0x40000000)
+            fc = fc_raw & 0x3FFFFFFF
+            char_count = cps[i + 1] - cps[i]
+            if is_ansi:
+                byte_off = fc // 2
+                pieces.append(wdoc[byte_off : byte_off + char_count].decode("cp1252", errors="replace"))
+            else:
+                pieces.append(wdoc[fc : fc + char_count * 2].decode("utf-16le", errors="replace"))
+        txt = "".join(pieces)
+        for ch in ("\r", "\x07", "\x0b"):
+            txt = txt.replace(ch, "\n")
+        cleaned = "\n".join(
+            line.strip()
+            for line in txt.splitlines()
+            if line.strip()
+            and not line.strip().startswith("EMBED ")
+            and "\x13" not in line
+            and "\x15" not in line
+        )
+        if cleaned:
+            return cleaned
+    except Exception:
+        pass
+
+    # Fallback: UTF-16LE / CP1252 printable runs (e.g., RTF-in-.doc or unusual Word docs)
+    if raw.lstrip().startswith(b"{\\rtf"):
+        text = re.sub(r"\\[a-z]+\d* ?|[{}]", "", raw.decode("cp1252", errors="ignore"))
+        return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+
+    runs = [
+        m.group(0).decode("utf-16le", errors="ignore").replace("\r", "\n")
+        for m in re.finditer(rb"(?:[^\x00-\x08\x0b\x0c\x0e-\x1f]\x00){8,}", raw)
+    ]
+    noise = ("Normal.dot", "WW8Num", "Microsoft", "WordDocument", "Root Entry", "Times New Roman")
+    filtered = [r.strip() for r in runs if not any(n in r for n in noise) and len(r.strip()) > 10]
+    if filtered:
+        return "\n".join(filtered)
+    raise ValueError("Text aus .doc-Datei konnte nicht extrahiert werden.")
+
+
 def extract_text_from_bytes(raw: bytes, ext: str) -> str:
-    """Extract clean plain text from .md, .txt, .docx, .odt, .pdf, .pptx."""
+    """Extract clean plain text from .md, .txt, .doc, .docx, .odt, .pdf, .pptx."""
     if ext in (".md", ".txt", ".csv", ".yaml", ".yml", ".json"):
         for enc in ("utf-8", "cp1252", "latin-1"):
             try:
@@ -280,6 +443,9 @@ def extract_text_from_bytes(raw: bytes, ext: str) -> str:
             except UnicodeDecodeError:
                 continue
         return raw.decode("utf-8", errors="replace")
+
+    if ext == ".doc":
+        return extract_word97_doc_text(raw)
 
     if ext == ".docx":
         doc = DocxDocument(io.BytesIO(raw))

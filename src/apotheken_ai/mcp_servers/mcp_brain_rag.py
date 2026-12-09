@@ -16,7 +16,7 @@ from apotheken_ai.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 mcp = MCPServer("mcp-brain-rag")
 
-SUPPORTED_RAG_EXTS = {".md", ".txt", ".docx", ".odt", ".pdf", ".pptx"}
+SUPPORTED_RAG_EXTS = {".md", ".txt", ".doc", ".docx", ".odt", ".pdf", ".pptx"}
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", flags=re.DOTALL)
 
 

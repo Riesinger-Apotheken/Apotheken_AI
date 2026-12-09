@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9\s]{10,30}\b")
+_GEMINI_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
 def strip_thinking(text: str) -> str:
@@ -64,7 +66,7 @@ class ModelRouter:
             AsyncOpenAI(
                 base_url=self.settings.gemini_base_url,
                 api_key=self.gemini_key,
-                timeout=180.0,
+                timeout=45.0,
                 max_retries=0,
             )
             if self.gemini_key
@@ -143,7 +145,11 @@ class ModelRouter:
 
         if provider == "gemini" and self.gemini_client is not None:
             last_err: Exception | None = None
-            for gem_model in self.gemini_cascade():
+            now = time.monotonic()
+            active_models = [
+                m for m in self.gemini_cascade() if _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now
+            ] or self.gemini_cascade()
+            for gem_model in active_models:
                 try:
                     kwargs: dict[str, Any] = {}
                     if response_format_json:
@@ -164,8 +170,9 @@ class ModelRouter:
                     }
                 except Exception as exc:
                     last_err = exc
+                    _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
                     logger.warning(
-                        "Gemini model %s unavailable (%s); trying next in cascade.",
+                        "Gemini model %s unavailable (%s); cooling down 10m and trying next in cascade.",
                         gem_model,
                         str(exc)[:180],
                     )

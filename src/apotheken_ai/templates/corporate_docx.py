@@ -452,3 +452,88 @@ def render_arbeitszeugnis(
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
+
+
+def render_stellenbeschreibung(
+    branch_key: str,
+    title: str,
+    meta_card: dict[str, str],
+    sections: list[dict[str, Any]],
+    logo_bytes: bytes | None = None,
+) -> bytes:
+    """Render a structured corporate job description (.docx) for KI-Verwaltung."""
+    branch = get_branch(branch_key)
+    doc = _configure_base_doc(branch, logo_bytes, "Personalabteilung (Vertraulich)")
+
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_title.paragraph_format.space_before = Pt(6)
+    p_title.paragraph_format.space_after = Pt(12)
+    rt = p_title.add_run(title.upper())
+    rt.font.size = Pt(15)
+    rt.font.bold = True
+    rt.font.color.rgb = COLOR_PRIMARY
+
+    if meta_card:
+        tbl = doc.add_table(rows=len(meta_card), cols=2)
+        _remove_table_borders(tbl)
+        for idx, (k, v) in enumerate(meta_card.items()):
+            c0, c1 = tbl.rows[idx].cells
+            c0.width = Cm(6.0)
+            c1.width = Cm(10.6)
+            _shade_cell(c0, "E8F2F4" if idx % 2 == 0 else "F4F7F8")
+            _shade_cell(c1, "F4F7F8" if idx % 2 == 0 else "FFFFFF")
+            r0 = c0.paragraphs[0].add_run(str(k))
+            r0.font.bold = True
+            r0.font.size = Pt(9.5)
+            r0.font.color.rgb = COLOR_PRIMARY
+            r1 = c1.paragraphs[0].add_run(str(v))
+            r1.font.size = Pt(9.5)
+
+    doc.add_paragraph()
+    for sec in sections:
+        heading = (sec.get("heading") or "").strip()
+        body = (sec.get("body") or "").strip()
+        bullets = sec.get("bullets") or []
+        if heading:
+            ph = doc.add_paragraph()
+            ph.paragraph_format.space_before = Pt(9)
+            ph.paragraph_format.space_after = Pt(4)
+            rh = ph.add_run(heading)
+            rh.font.size = Pt(11.5)
+            rh.font.bold = True
+            rh.font.color.rgb = COLOR_PRIMARY
+        if body:
+            for para in body.split("\n\n"):
+                p = doc.add_paragraph(para.strip())
+                p.paragraph_format.space_after = Pt(4)
+                p.paragraph_format.line_spacing = 1.15
+        for item in bullets:
+            pb = doc.add_paragraph(f"•  {str(item).strip()}")
+            pb.paragraph_format.left_indent = Cm(0.5)
+            pb.paragraph_format.space_after = Pt(2.5)
+
+    p_adapt = doc.add_paragraph(
+        "\nÄnderungsvorbehalt: Die Riesinger Apotheken behalten sich vor, diese Stellenbeschreibung "
+        "im Rahmen des Direktionsrechts an aktuelle gesetzliche und betriebliche Erfordernisse anzupassen."
+    )
+    p_adapt.paragraph_format.space_before = Pt(10)
+    for r in p_adapt.runs:
+        r.font.size = Pt(9)
+        r.font.color.rgb = COLOR_MUTED
+
+    p_place = doc.add_paragraph(f"\n{branch.city}, den {dt.date.today().strftime('%d.%m.%Y')}")
+    p_place.paragraph_format.space_before = Pt(10)
+    p_place.paragraph_format.space_after = Pt(22)
+
+    sig_tbl = doc.add_table(rows=1, cols=2)
+    _remove_table_borders(sig_tbl)
+    sc1, sc2 = sig_tbl.rows[0].cells
+    sc1.width = Cm(8.3)
+    sc2.width = Cm(8.3)
+    sc1.paragraphs[0].add_run("_____________________________________\nStelleninhaber/in").font.size = Pt(9.5)
+    sc2.paragraphs[0].add_run("_____________________________________\nApothekenleitung / Geschäftsführung").font.size = Pt(9.5)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
