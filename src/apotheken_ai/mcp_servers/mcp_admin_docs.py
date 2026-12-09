@@ -73,6 +73,7 @@ async def create_hr_arbeitsvertrag_impl(
     employer_block: str,
     employee_block: str,
     clauses: list[dict[str, str]],
+    employee_name: str = "",
 ) -> dict[str, Any]:
     nc = NextcloudClient(allow_verwaltung=True)
     logo = await fetch_brand_logo(nc)
@@ -83,6 +84,7 @@ async def create_hr_arbeitsvertrag_impl(
         employee_block=employee_block,
         clauses=clauses,
         logo_bytes=logo,
+        employee_name=employee_name,
     )
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
@@ -99,6 +101,7 @@ async def create_hr_arbeitszeugnis_impl(
     duties_bullets: list[str],
     evaluation_paragraphs: list[str],
     closing_paragraph: str,
+    employee_name: str = "",
 ) -> dict[str, Any]:
     nc = NextcloudClient(allow_verwaltung=True)
     logo = await fetch_brand_logo(nc)
@@ -110,6 +113,7 @@ async def create_hr_arbeitszeugnis_impl(
         evaluation_paragraphs=evaluation_paragraphs,
         closing_paragraph=closing_paragraph,
         logo_bytes=logo,
+        employee_name=employee_name,
     )
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
@@ -124,6 +128,7 @@ async def create_hr_stellenbeschreibung_impl(
     title: str,
     meta_card: dict[str, str],
     sections: list[dict[str, Any]],
+    employee_name: str = "",
 ) -> dict[str, Any]:
     nc = NextcloudClient(allow_verwaltung=True)
     logo = await fetch_brand_logo(nc)
@@ -133,10 +138,11 @@ async def create_hr_stellenbeschreibung_impl(
         meta_card=meta_card,
         sections=sections,
         logo_bytes=logo,
+        employee_name=employee_name,
     )
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
-    out_path = f"KI-Verwaltung/03_Vorlagen-und-Checklisten/{date_prefix}_{clean_slug}.docx"
+    out_path = f"KI-Verwaltung/03_Stellenbeschreibungen-Entwuerfe/{date_prefix}_{clean_slug}.docx"
     await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
     return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
 
@@ -193,6 +199,7 @@ async def draft_arbeitsvertrag(
     employer_block: str,
     employee_block: str,
     clauses_json: str,
+    employee_name: str = "",
 ) -> dict[str, Any]:
     """Save an employment contract draft (.docx) strictly into the isolated KI-Verwaltung compartment."""
     clauses = json.loads(clauses_json) if clauses_json.strip() else []
@@ -203,6 +210,7 @@ async def draft_arbeitsvertrag(
         employer_block=employer_block,
         employee_block=employee_block,
         clauses=clauses,
+        employee_name=employee_name,
     )
 
 
@@ -215,6 +223,7 @@ async def draft_arbeitszeugnis(
     duties_bullets_json: str,
     evaluation_paragraphs_json: str,
     closing_paragraph: str,
+    employee_name: str = "",
 ) -> dict[str, Any]:
     """Save a qualified reference letter (.docx) strictly into the isolated KI-Verwaltung compartment."""
     duties = json.loads(duties_bullets_json) if duties_bullets_json.strip() else []
@@ -227,6 +236,29 @@ async def draft_arbeitszeugnis(
         duties_bullets=duties,
         evaluation_paragraphs=evals,
         closing_paragraph=closing_paragraph,
+        employee_name=employee_name,
+    )
+
+
+@mcp.tool()
+async def draft_stellenbeschreibung(
+    filename_slug: str,
+    branch_key: str,
+    title: str,
+    meta_card_json: str,
+    sections_json: str,
+    employee_name: str = "",
+) -> dict[str, Any]:
+    """Save a job description draft (.docx) strictly into KI-Verwaltung/03_Stellenbeschreibungen-Entwuerfe."""
+    meta_card = json.loads(meta_card_json) if meta_card_json.strip() else {}
+    sections = json.loads(sections_json) if sections_json.strip() else []
+    return await create_hr_stellenbeschreibung_impl(
+        filename_slug=filename_slug,
+        branch_key=branch_key,
+        title=title,
+        meta_card=meta_card,
+        sections=sections,
+        employee_name=employee_name,
     )
 
 

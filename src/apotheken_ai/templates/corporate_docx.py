@@ -136,6 +136,17 @@ def _add_bottom_border(paragraph, color_hex: str = "0F4C5C", sz: str = "12") -> 
     p_pr.append(p_bdr)
 
 
+def _set_hr_metadata(
+    doc: DocxDocument, title: str, employee_name: str = "", hr_doc_type: str = ""
+) -> None:
+    """Attach structured employee and document-type metadata to DOCX core properties."""
+    doc.core_properties.title = title
+    clean_emp = (employee_name or "").strip()
+    clean_type = (hr_doc_type or "").strip()
+    if clean_emp or clean_type:
+        doc.core_properties.keywords = f"hr_employee={clean_emp};hr_doc_type={clean_type}"
+
+
 def _configure_base_doc(branch: BranchInfo, logo_bytes: bytes | None, doc_label: str) -> DocxDocument:
     doc = DocxDocument()
     sec = doc.sections[0]
@@ -307,9 +318,11 @@ def render_arbeitsvertrag(
     employee_block: str,
     clauses: list[dict[str, str]],
     logo_bytes: bytes | None = None,
+    employee_name: str = "",
 ) -> bytes:
     branch = get_branch(branch_key)
     doc = _configure_base_doc(branch, logo_bytes, "Personalabteilung (Vertraulich)")
+    _set_hr_metadata(doc, title, employee_name=employee_name, hr_doc_type="Arbeitsvertrag")
 
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -400,9 +413,12 @@ def render_arbeitszeugnis(
     evaluation_paragraphs: list[str],
     closing_paragraph: str,
     logo_bytes: bytes | None = None,
+    employee_name: str = "",
 ) -> bytes:
     branch = get_branch(branch_key)
     doc = _configure_base_doc(branch, logo_bytes, "Personalabteilung (Vertraulich)")
+    hr_type = "Zwischenzeugnis" if "zwischen" in title.lower() else "Arbeitszeugnis"
+    _set_hr_metadata(doc, title, employee_name=employee_name, hr_doc_type=hr_type)
 
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -460,10 +476,12 @@ def render_stellenbeschreibung(
     meta_card: dict[str, str],
     sections: list[dict[str, Any]],
     logo_bytes: bytes | None = None,
+    employee_name: str = "",
 ) -> bytes:
     """Render a structured corporate job description (.docx) for KI-Verwaltung."""
     branch = get_branch(branch_key)
     doc = _configure_base_doc(branch, logo_bytes, "Personalabteilung (Vertraulich)")
+    _set_hr_metadata(doc, title, employee_name=employee_name, hr_doc_type="Stellenbeschreibung")
 
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER

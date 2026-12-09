@@ -141,26 +141,81 @@ async def nc_write_staged_sop_impl(
 
 
 async def nc_promote_sop_to_handbook_impl(
-    staged_filename: str, category: str = "hv"
-) -> dict[str, str]:
+    staged_filename: str, category: str = ""
+) -> dict[str, Any]:
     nc = NextcloudClient()
-    fname = PurePosixPath(staged_filename).name
-    if not fname.endswith(".md"):
-        fname += ".md"
-    src = f"KI-Workspace/01_KI-Review-Staging/SOP-Entwuerfe/{fname}"
+    raw_ref = staged_filename.strip().lstrip("/")
+    if "/" in raw_ref:
+        src = raw_ref
+        fname = PurePosixPath(src).name
+    else:
+        fname = PurePosixPath(raw_ref).name
+        if not fname.endswith(".md"):
+            fname += ".md"
+        src = f"KI-Workspace/01_KI-Review-Staging/SOP-Entwuerfe/{fname}"
+
     content = await nc.extract_text(src, max_chars=200000)
-    content_verified = re.sub(r"^status:\s*review\b", "status: verified", content, flags=re.MULTILINE)
-    content_verified = content_verified.replace("| **Status:** `review` |", "| **Status:** `verified` |")
-    target_dir = CATEGORY_TO_HANDBUCH_DIR.get(category, CATEGORY_TO_HANDBUCH_DIR["hv"])
+
+    parsed_cat = ""
+    parsed_roles: list[str] = ["Mitarbeiter", "Apotheker", "PTA", "PKA"]
+    fm_match = re.match(r"^---\s*\n(.*?)\n---\s*\n", content, flags=re.DOTALL)
+    if fm_match:
+        fm_block = fm_match.group(1)
+        m_cat = re.search(r"^category:\s*(.+)$", fm_block, flags=re.MULTILINE)
+        if m_cat:
+            parsed_cat = m_cat.group(1).strip().strip("\"'")
+        m_roles = re.search(r"^roles:\s*\[([^\]]*)\]", fm_block, flags=re.MULTILINE)
+        if m_roles:
+            items = [x.strip().strip("\"'") for x in m_roles.group(1).split(",") if x.strip()]
+            if items:
+                parsed_roles = items
+
+    resolved_cat = (category or parsed_cat or "hv").lower().strip()
+    today_iso = dt.date.today().isoformat()
+    today_de = dt.date.today().strftime("%d.%m.%Y")
+
+    content_verified = re.sub(
+        r"^status:\s*review\b",
+        f"status: verified\napproved: {today_iso}",
+        content,
+        flags=re.MULTILINE,
+    )
+    content_verified = content_verified.replace(
+        "| **Status:** `review` |",
+        "| **Status:** `verified` |",
+    )
+    content_verified = content_verified.replace(
+        "*Automatisch erstellt & fachlich gegengeprüft durch Riesinger KI-Scribe. "
+        "Bitte vor Übernahme ins offizielle Handbuch durch Apotheken-/Filialleitung freigeben.*",
+        f"*Freigegeben und veröffentlicht im offiziellen Riesinger-Handbuch am {today_de}.*",
+    )
+
+    target_dir = CATEGORY_TO_HANDBUCH_DIR.get(resolved_cat, CATEGORY_TO_HANDBUCH_DIR["hv"])
     dst = f"{target_dir}/{fname}"
     await nc.upload_markdown(dst, content_verified)
-    # Also copy into Collective Riesinger-Handbuch so Collectives UI displays it immediately
-    collective_dst = f"Riesinger-Handbuch/{fname}"
+
+    # Mirror into Collectives 4.8 wiki tree AND legacy GF 12 Riesinger-Handbuch
+    sub_bucket = PurePosixPath(target_dir).name
+    collective_wiki_dst = f".Collectives/Riesinger-Handbuch/{sub_bucket}/{fname}"
     try:
-        await nc.upload_markdown(collective_dst, content_verified)
+        await nc.upload_markdown(collective_wiki_dst, content_verified)
     except Exception:
-        collective_dst = ""
-    return {"handbook_path": dst, "collective_path": collective_dst, "status": "verified"}
+        collective_wiki_dst = ""
+
+    gf12_dst = f"Riesinger-Handbuch/{fname}"
+    try:
+        await nc.upload_markdown(gf12_dst, content_verified)
+    except Exception:
+        gf12_dst = ""
+
+    return {
+        "handbook_path": dst,
+        "collective_path": collective_wiki_dst,
+        "gf12_path": gf12_dst,
+        "category": resolved_cat,
+        "roles": parsed_roles,
+        "status": "verified",
+    }
 
 
 async def nc_log_missing_knowledge_impl(
@@ -216,7 +271,7 @@ async def nc_write_staged_sop(
 
 
 @mcp.tool()
-async def nc_promote_sop_to_handbook(staged_filename: str, category: str = "hv") -> dict[str, str]:
+async def nc_promote_sop_to_handbook(staged_filename: str, category: str = "") -> dict[str, Any]:
     """Promote a reviewed SOP from Staging into KI-Workspace/10_Riesinger-Handbuch and Collectives."""
     return await nc_promote_sop_to_handbook_impl(staged_filename=staged_filename, category=category)
 

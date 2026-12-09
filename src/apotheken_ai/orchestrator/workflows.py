@@ -24,6 +24,7 @@ from apotheken_ai.mcp_servers.mcp_admin_docs import (
 from apotheken_ai.mcp_servers.mcp_brain_rag import brain_ingest_path_impl, brain_query_impl
 from apotheken_ai.mcp_servers.mcp_nextcloud import (
     nc_log_missing_knowledge_impl,
+    nc_promote_sop_to_handbook_impl,
     nc_write_staged_sop_impl,
     slugify,
 )
@@ -147,12 +148,16 @@ async def bootstrap_nextcloud_brain(force_master: bool = False) -> dict[str, Any
         if not await nc.exists(path):
             await nc.upload_markdown(path, content)
             written.append(path)
-        coll_path = f"Riesinger-Handbuch/{PurePosixPath(path).name}"
-        if not await nc.exists(coll_path):
-            try:
-                await nc.upload_markdown(coll_path, content)
-            except Exception:
-                pass
+        fname = PurePosixPath(path).name
+        for coll_path in (
+            f"Riesinger-Handbuch/{fname}",
+            f".Collectives/Riesinger-Handbuch/00_Start-Hier-Onboarding/{fname}",
+        ):
+            if not await nc.exists(coll_path):
+                try:
+                    await nc.upload_markdown(coll_path, content)
+                except Exception:
+                    pass
 
     return {"master_template": master_path, "onboarding_pages_created": written}
 
@@ -711,6 +716,7 @@ async def _generate_arbeitsvertrag_doc(
         employer_block=hydrated.get("employer_block", branch.title),
         employee_block=hydrated.get("employee_block", full_name),
         clauses=hydrated.get("clauses") or [],
+        employee_name=full_name,
     )
     return {**out, "provider": qa["provider"], "model": qa["model"], "pii_local_only": True}
 
@@ -810,6 +816,7 @@ async def _generate_arbeitszeugnis_doc(
     )
     hydrated = apply_local_pii_placeholders(final_template, pii_map)
     slug = f"{hr_type}-{slugify(last_name)}-{slugify(first_name)}"
+    full_name = pii_map["{{VOLLER_NAME}}"]
     out = await create_hr_arbeitszeugnis_impl(
         filename_slug=slug,
         branch_key=branch.key,
@@ -818,6 +825,7 @@ async def _generate_arbeitszeugnis_doc(
         duties_bullets=hydrated.get("duties_bullets") or [],
         evaluation_paragraphs=hydrated.get("evaluation_paragraphs") or [],
         closing_paragraph=hydrated.get("closing_paragraph", ""),
+        employee_name=full_name,
     )
     return {**out, "provider": qa["provider"], "model": qa["model"], "pii_local_only": True}
 
@@ -895,12 +903,14 @@ async def _generate_stellenbeschreibung_doc(
     )
     hydrated = apply_local_pii_placeholders(final_template, pii_map)
     slug = f"stellenbeschreibung-{slugify(last_name)}-{slugify(first_name)}"
+    full_name = pii_map["{{VOLLER_NAME}}"]
     out = await create_hr_stellenbeschreibung_impl(
         filename_slug=slug,
         branch_key=branch.key,
         title=hydrated.get("title", f"STELLENBESCHREIBUNG — {position}"),
         meta_card=hydrated.get("meta_card") or {},
         sections=hydrated.get("sections") or [],
+        employee_name=full_name,
     )
     return {**out, "provider": qa["provider"], "model": qa["model"], "pii_local_only": True}
 
@@ -1293,8 +1303,137 @@ async def document_new_agent_hook(agent: AgentDefinition) -> None:
         logger.warning("Auto-Scribe post-registration hook failed for %s: %s", agent.id, exc)
 
 
+async def _append_workspace_approval_log(nc: NextcloudClient, new_rows: list[str]) -> None:
+    if not new_rows:
+        return
+    log_path = "KI-Workspace/09_Freigegeben-zur-Ablage/_Freigabe-Protokoll.md"
+    header = (
+        "# Freigabe-Protokoll: KI-Workspace -> Riesinger-Handbuch & KI-Brain\n\n"
+        "| Zeitpunkt | Quelle (Staging/Freigabe) | Auslöser | Veröffentlichtes Ziel |\n"
+        "|---|---|---|---|\n"
+    )
+    try:
+        existing = await nc.extract_text(log_path, max_chars=200000)
+        if not existing.strip():
+            existing = header
+    except FileNotFoundError:
+        existing = header
+    if not existing.endswith("\n"):
+        existing += "\n"
+    await nc.upload_markdown(log_path, existing + "\n".join(new_rows) + "\n")
+
+
+async def process_workspace_approvals(nc: NextcloudClient) -> None:
+    """Detect approved SOPs/presentations/admin docs (via folder or 'Freigegeben' tag) and publish them."""
+    candidates: list[tuple[Any, str]] = []
+    approval_dir = "KI-Workspace/09_Freigegeben-zur-Ablage"
+    try:
+        for entry in await nc.propfind_list(approval_dir, depth=1):
+            if (
+                entry.is_dir
+                or entry.name.startswith(".")
+                or entry.name.startswith("_")
+                or entry.name.endswith(".part")
+                or ".ocTransferId" in entry.name
+            ):
+                continue
+            candidates.append((entry, f"Ordner {approval_dir.split('/')[-1]}"))
+    except Exception as exc:
+        logger.debug("Workspace approval folder check failed: %s", exc)
+
+    staging_dirs = (
+        "KI-Workspace/01_KI-Review-Staging/SOP-Entwuerfe",
+        "KI-Workspace/01_KI-Review-Staging/Praesentationen",
+        "KI-Workspace/01_KI-Review-Staging/Admin-Dokumente",
+    )
+    for sdir in staging_dirs:
+        try:
+            for entry in await nc.propfind_list(sdir, depth=1):
+                if (
+                    entry.is_dir
+                    or entry.name.startswith(".")
+                    or entry.name.startswith("_")
+                    or entry.name.endswith(".part")
+                    or ".ocTransferId" in entry.name
+                ):
+                    continue
+                if any(t.lower() == "freigegeben" for t in entry.tags):
+                    candidates.append((entry, "Tag 'Freigegeben'"))
+        except Exception as exc:
+            logger.debug("Workspace staging tag check failed for %s: %s", sdir, exc)
+
+    if not candidates:
+        return
+
+    # Process .pptx before any companion *_Quellen.md in the same batch
+    candidates.sort(key=lambda pair: 0 if PurePosixPath(pair[0].name).suffix.lower() == ".pptx" else 1)
+
+    handled_paths: set[str] = set()
+    log_rows: list[str] = []
+    ts_prefix = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts_human = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    for entry, trigger in candidates:
+        if entry.rel_path in handled_paths:
+            continue
+        ext = PurePosixPath(entry.name).suffix.lower()
+        archived_path = f"{approval_dir}/_Abgelegt/{ts_prefix}_{entry.name}"
+        src_parent = str(PurePosixPath(entry.rel_path).parent)
+
+        try:
+            if ext == ".md":
+                promoted = await nc_promote_sop_to_handbook_impl(entry.rel_path)
+                await nc.move_file(entry.rel_path, archived_path)
+                handled_paths.add(entry.rel_path)
+                hb_dir = PurePosixPath(promoted["handbook_path"]).parent.as_posix()
+                await brain_ingest_path_impl(
+                    hb_dir,
+                    roles=promoted.get("roles"),
+                    domain=promoted.get("category", "handbuch"),
+                )
+                target_desc = promoted["handbook_path"]
+                if promoted.get("collective_path"):
+                    target_desc += f" + {promoted['collective_path']}"
+                target_desc += " (RAG aktualisiert)"
+                log_rows.append(f"| {ts_human} | `{entry.rel_path}` | {trigger} | `{target_desc}` |")
+                logger.info("Workspace SOP approved (%s): %s -> %s", trigger, entry.rel_path, promoted["handbook_path"])
+
+            elif ext == ".pptx":
+                target_dir = "KI-Workspace/10_Riesinger-Handbuch/40_Wissen-und-Schulungen"
+                dst_pptx = f"{target_dir}/{entry.name}"
+                await nc.copy_file(entry.rel_path, dst_pptx)
+                await nc.move_file(entry.rel_path, archived_path)
+                handled_paths.add(entry.rel_path)
+
+                companion_name = f"{PurePosixPath(entry.name).stem}_Quellen.md"
+                companion_src = f"{src_parent}/{companion_name}" if src_parent and src_parent != "." else companion_name
+                if await nc.exists(companion_src):
+                    await nc.copy_file(companion_src, f"{target_dir}/{companion_name}")
+                    await nc.move_file(companion_src, f"{approval_dir}/_Abgelegt/{ts_prefix}_{companion_name}")
+                    handled_paths.add(companion_src)
+
+                await brain_ingest_path_impl(target_dir, domain="wissen")
+                log_rows.append(f"| {ts_human} | `{entry.rel_path}` | {trigger} | `{dst_pptx}` (RAG aktualisiert) |")
+                logger.info("Workspace PPTX approved (%s): %s -> %s", trigger, entry.rel_path, dst_pptx)
+
+            elif ext in (".docx", ".odt", ".pdf"):
+                target_dir = "KI-Workspace/10_Riesinger-Handbuch/30_Verwaltung-und-Formulare"
+                dst_doc = f"{target_dir}/{entry.name}"
+                await nc.copy_file(entry.rel_path, dst_doc)
+                await nc.move_file(entry.rel_path, archived_path)
+                handled_paths.add(entry.rel_path)
+                await brain_ingest_path_impl(target_dir, domain="verwaltung")
+                log_rows.append(f"| {ts_human} | `{entry.rel_path}` | {trigger} | `{dst_doc}` (RAG aktualisiert) |")
+                logger.info("Workspace Admin Doc approved (%s): %s -> %s", trigger, entry.rel_path, dst_doc)
+        except Exception as exc:
+            logger.exception("Workspace approval processing failed for %s", entry.rel_path)
+            log_rows.append(f"| {ts_human} | `{entry.rel_path}` | {trigger} | FEHLER: `{exc}` |")
+
+    await _append_workspace_approval_log(nc, log_rows)
+
+
 async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
-    """Poll KI-Workspace/00_KI-Inbox/* and KI-Verwaltung/00_Personal-Inbox/* every 20s."""
+    """Poll KI-Workspace & KI-Verwaltung inboxes + workspace approvals every 20s."""
     from apotheken_ai.orchestrator.jobs import create_job
 
     inbox_routes = [
@@ -1312,17 +1451,26 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
     nc = NextcloudClient()
     nc_hr = NextcloudClient(allow_verwaltung=True)
 
-    # Ensure HR intent subfolders exist
+    # Ensure HR intent, template, and approval subfolders exist
     for hr_dir in (
         "KI-Verwaltung/00_Personal-Inbox/Fuer-Arbeitszeugnis",
         "KI-Verwaltung/00_Personal-Inbox/Fuer-Arbeitsvertrag",
         "KI-Verwaltung/00_Personal-Inbox/Fuer-Stellenbeschreibung",
         "KI-Verwaltung/00_Personal-Inbox/_Verarbeitet",
+        "KI-Verwaltung/03_Stellenbeschreibungen-Entwuerfe",
+        "KI-Verwaltung/09_Freigegeben-zur-Ablage/_Abgelegt",
+        "KI-Verwaltung/09_Freigegeben-zur-Ablage/_Manuell-Pruefen",
+        "KI-Verwaltung/90_Vorlagen-und-Checklisten",
     ):
         try:
             await nc_hr.mkcol_p(hr_dir)
         except Exception as exc:
             logger.debug("HR mkcol_p %s: %s", hr_dir, exc)
+
+    try:
+        await nc.mkcol_p("KI-Workspace/09_Freigegeben-zur-Ablage/_Abgelegt")
+    except Exception as exc:
+        logger.debug("Workspace mkcol_p approval dir: %s", exc)
 
     while not stop_event.is_set():
         for folder, kind in inbox_routes:
@@ -1382,6 +1530,8 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
                     asyncio.create_task(run_personal_inbox_job(job))
             except Exception as exc:
                 logger.debug("HR Inbox watcher check for %s: %s", folder, exc)
+
+        await process_workspace_approvals(nc)
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=20.0)

@@ -17,6 +17,7 @@ from pypdf import PdfReader
 from apotheken_ai.config import Settings, get_settings
 
 DAV_NS = {"d": "DAV:"}
+OC_NS = {"d": "DAV:", "oc": "http://owncloud.org/ns"}
 
 FORBIDDEN_ALWAYS = (
     "apothekenverwaltung",
@@ -32,6 +33,7 @@ FORBIDDEN_STAFF_ONLY = ("ki-verwaltung",)
 WRITABLE_STAFF_PREFIXES = (
     "KI-Workspace/",
     "Riesinger-Handbuch/",
+    ".Collectives/Riesinger-Handbuch/",
     "Collectives/Riesinger-Handbuch/",
     "Kollektive/Riesinger-Handbuch/",
 )
@@ -48,6 +50,8 @@ class NCEntry:
     size: int = 0
     last_modified: str = ""
     content_type: str = ""
+    file_id: str = ""
+    tags: tuple[str, ...] = ()
 
 
 class NextcloudClient:
@@ -115,8 +119,9 @@ class NextcloudClient:
         url = self._dav_url(norm, is_dir=True)
         body = (
             '<?xml version="1.0"?>'
-            '<d:propfind xmlns:d="DAV:"><d:prop>'
+            '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop>'
             "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getcontenttype/>"
+            "<oc:fileid/><oc:tags/>"
             "</d:prop></d:propfind>"
         )
         async with self._client() as client:
@@ -158,6 +163,17 @@ class NextcloudClient:
             size_el = prop.find("d:getcontentlength", DAV_NS)
             mod_el = prop.find("d:getlastmodified", DAV_NS)
             ct_el = prop.find("d:getcontenttype", DAV_NS)
+            fid_el = prop.find("oc:fileid", OC_NS)
+            tags_el = prop.find("oc:tags", OC_NS)
+            tags = (
+                tuple(
+                    t.text.strip()
+                    for t in tags_el.findall("oc:tag", OC_NS)
+                    if t.text and t.text.strip()
+                )
+                if tags_el is not None
+                else ()
+            )
             entries.append(
                 NCEntry(
                     href=href_el.text,
@@ -167,6 +183,8 @@ class NextcloudClient:
                     size=int(size_el.text) if size_el is not None and size_el.text else 0,
                     last_modified=mod_el.text if mod_el is not None and mod_el.text else "",
                     content_type=ct_el.text if ct_el is not None and ct_el.text else "",
+                    file_id=fid_el.text.strip() if fid_el is not None and fid_el.text else "",
+                    tags=tags,
                 )
             )
         return entries
@@ -182,7 +200,11 @@ class NextcloudClient:
             except FileNotFoundError:
                 continue
             for item in items:
-                if item.name.startswith(".") or item.name == "_Verarbeitet":
+                if item.name.startswith(".") or item.name in (
+                    "_Verarbeitet",
+                    "_Abgelegt",
+                    "_Manuell-Pruefen",
+                ):
                     continue
                 if item.is_dir:
                     queue.append(item.rel_path)
@@ -227,6 +249,8 @@ class NextcloudClient:
         async with self._client() as client:
             for i in range(1, len(parts) + 1):
                 sub = "/".join(parts[:i])
+                if sub.lower() == ".collectives":
+                    continue
                 resp = await client.request("MKCOL", self._dav_url(sub, is_dir=True))
                 if resp.status_code not in (201, 405, 301, 302):
                     resp.raise_for_status()
@@ -271,6 +295,30 @@ class NextcloudClient:
             )
             resp.raise_for_status()
         return dst_norm
+
+    async def copy_file(self, src_rel_path: str, dst_rel_path: str) -> str:
+        src_norm = self._normalize_rel(src_rel_path)
+        dst_norm = self._normalize_rel(dst_rel_path)
+        self._assert_writable(dst_norm)
+        parent = str(PurePosixPath(dst_norm).parent)
+        if parent and parent != ".":
+            await self.mkcol_p(parent)
+        async with self._client() as client:
+            resp = await client.request(
+                "COPY",
+                self._dav_url(src_norm, is_dir=False),
+                headers={"Destination": self._dav_url(dst_norm, is_dir=False), "Overwrite": "T"},
+            )
+            resp.raise_for_status()
+        return dst_norm
+
+    async def delete_file(self, rel_path: str) -> None:
+        norm = self._normalize_rel(rel_path)
+        self._assert_writable(norm)
+        async with self._client() as client:
+            resp = await client.request("DELETE", self._dav_url(norm, is_dir=False))
+            if resp.status_code not in (200, 204, 404):
+                resp.raise_for_status()
 
 
 def _parse_ole_streams(data: bytes) -> dict[str, bytes]:
