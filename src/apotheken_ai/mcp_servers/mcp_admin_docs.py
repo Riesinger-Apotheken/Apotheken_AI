@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import datetime as dt
-import io
 import json
 from pathlib import PurePosixPath
 from typing import Any
 
-from docx import Document as DocxDocument
-from docx.shared import Inches, Pt, RGBColor
 from mcp.server.mcpserver import MCPServer
 
 from apotheken_ai.clients.model_router import ModelRouter
 from apotheken_ai.clients.nextcloud import NextcloudClient
 from apotheken_ai.mcp_servers.mcp_nextcloud import slugify
+from apotheken_ai.templates.corporate_docx import (
+    render_arbeitsvertrag,
+    render_arbeitszeugnis,
+    render_din5008_letter,
+)
 from apotheken_ai.templates.master_pptx import fetch_brand_logo
 
 mcp = MCPServer("mcp-admin-docs")
@@ -26,95 +28,93 @@ DOC_TYPE_LABELS = {
     "stellenanzeige": "Stellenanzeige (Entwurf)",
 }
 
-
-def render_admin_docx_bytes(
-    doc_type: str,
-    title: str,
-    metadata_fields: dict[str, str],
-    sections: list[dict[str, str]],
-    logo_bytes: bytes | None = None,
-) -> bytes:
-    doc = DocxDocument()
-    for sec in doc.sections:
-        sec.top_margin = Inches(0.8)
-        sec.bottom_margin = Inches(0.8)
-        sec.left_margin = Inches(0.9)
-        sec.right_margin = Inches(0.9)
-
-    if logo_bytes:
-        try:
-            p_logo = doc.add_paragraph()
-            p_logo.add_run().add_picture(io.BytesIO(logo_bytes), height=Inches(0.55))
-        except Exception:
-            pass
-
-    type_label = DOC_TYPE_LABELS.get(doc_type, doc_type.replace("_", " ").title())
-    p_cat = doc.add_paragraph()
-    r_cat = p_cat.add_run(f"Riesinger Apotheken  |  {type_label}")
-    r_cat.font.size = Pt(10)
-    r_cat.font.bold = True
-    r_cat.font.color.rgb = RGBColor(0x0F, 0x4C, 0x5C)
-
-    h = doc.add_heading(title, level=1)
-    for run in h.runs:
-        run.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
-
-    if metadata_fields:
-        table = doc.add_table(rows=len(metadata_fields), cols=2)
-        table.style = "Table Grid"
-        for idx, (k, v) in enumerate(metadata_fields.items()):
-            row = table.rows[idx]
-            row.cells[0].text = str(k)
-            row.cells[1].text = str(v)
-
-    doc.add_paragraph()
-    for sec in sections:
-        heading = sec.get("heading", "").strip()
-        body = sec.get("body", "").strip()
-        if heading:
-            doc.add_heading(heading, level=2)
-        if body:
-            for para in body.split("\n\n"):
-                p = doc.add_paragraph(para.strip())
-                p.paragraph_format.space_after = Pt(6)
-
-    p_foot = doc.add_paragraph()
-    r_foot = p_foot.add_run(
-        f"\nErstellt am {dt.date.today().isoformat()} (KI-Entwurf — vor Versand/Freigabe fachlich prüfen)"
-    )
-    r_foot.font.size = Pt(9)
-    r_foot.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
-
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
-async def create_admin_docx_impl(
+async def create_din5008_docx_impl(
     doc_type: str,
     filename_slug: str,
-    title: str,
-    metadata_fields: dict[str, str],
+    branch_key: str,
+    recipient_lines: list[str],
+    meta_fields: dict[str, str],
+    subject: str,
+    salutation: str,
     sections: list[dict[str, str]],
+    closing: str = "Mit freundlichen Grüßen",
+    signer_lines: list[str] | None = None,
+    attachments: list[str] | None = None,
 ) -> dict[str, Any]:
     nc = NextcloudClient()
     logo = await fetch_brand_logo(nc)
-    docx_bytes = render_admin_docx_bytes(
-        doc_type=doc_type,
-        title=title,
-        metadata_fields=metadata_fields,
+    docx_bytes = render_din5008_letter(
+        branch_key=branch_key,
+        recipient_lines=recipient_lines,
+        meta_fields=meta_fields,
+        subject=subject,
+        salutation=salutation,
         sections=sections,
+        closing=closing,
+        signer_lines=signer_lines,
+        attachments=attachments,
+        logo_bytes=logo,
+    )
+    date_prefix = dt.date.today().isoformat()
+    clean_slug = slugify(filename_slug or subject or doc_type)
+    out_path = f"KI-Workspace/01_KI-Review-Staging/Admin-Dokumente/{date_prefix}_{clean_slug}.docx"
+    await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
+    return {"docx_path": out_path, "bytes": len(docx_bytes)}
+
+
+async def create_hr_arbeitsvertrag_impl(
+    filename_slug: str,
+    branch_key: str,
+    title: str,
+    employer_block: str,
+    employee_block: str,
+    clauses: list[dict[str, str]],
+) -> dict[str, Any]:
+    nc = NextcloudClient(allow_verwaltung=True)
+    logo = await fetch_brand_logo(nc)
+    docx_bytes = render_arbeitsvertrag(
+        branch_key=branch_key,
+        title=title,
+        employer_block=employer_block,
+        employee_block=employee_block,
+        clauses=clauses,
         logo_bytes=logo,
     )
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
-    out_path = f"KI-Workspace/01_KI-Review-Staging/Admin-Dokumente/{date_prefix}_{clean_slug}.docx"
-    await nc.upload_bytes(
-        out_path,
-        docx_bytes,
-        content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    out_path = f"KI-Verwaltung/01_Arbeitsvertraege-Entwuerfe/{date_prefix}_{clean_slug}.docx"
+    await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
+    return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
+
+
+async def create_hr_arbeitszeugnis_impl(
+    filename_slug: str,
+    branch_key: str,
+    title: str,
+    intro_paragraph: str,
+    duties_bullets: list[str],
+    evaluation_paragraphs: list[str],
+    closing_paragraph: str,
+) -> dict[str, Any]:
+    nc = NextcloudClient(allow_verwaltung=True)
+    logo = await fetch_brand_logo(nc)
+    docx_bytes = render_arbeitszeugnis(
+        branch_key=branch_key,
+        title=title,
+        intro_paragraph=intro_paragraph,
+        duties_bullets=duties_bullets,
+        evaluation_paragraphs=evaluation_paragraphs,
+        closing_paragraph=closing_paragraph,
+        logo_bytes=logo,
     )
-    return {"docx_path": out_path, "bytes": len(docx_bytes)}
+    date_prefix = dt.date.today().isoformat()
+    clean_slug = slugify(filename_slug or title)
+    out_path = f"KI-Verwaltung/02_Arbeitszeugnisse-Entwuerfe/{date_prefix}_{clean_slug}.docx"
+    await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
+    return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
 
 
 async def list_existing_qms_templates_impl() -> dict[str, list[str]]:
@@ -142,16 +142,67 @@ async def create_admin_docx(
     title: str,
     metadata_fields_json: str,
     sections_json: str,
+    branch_key: str = "wertingen",
+    recipient_lines_json: str = "[]",
 ) -> dict[str, Any]:
-    """Generate a formatted .docx administrative document into Nextcloud Staging (ready for EuroOffice)."""
+    """Generate a DIN-5008 formatted .docx administrative document into Nextcloud Staging."""
     meta = json.loads(metadata_fields_json) if metadata_fields_json.strip() else {}
     sections = json.loads(sections_json) if sections_json.strip() else []
-    return await create_admin_docx_impl(
+    rec = json.loads(recipient_lines_json) if recipient_lines_json.strip() else []
+    return await create_din5008_docx_impl(
         doc_type=doc_type,
         filename_slug=filename_slug,
-        title=title,
-        metadata_fields=meta,
+        branch_key=branch_key,
+        recipient_lines=rec,
+        meta_fields=meta,
+        subject=title,
+        salutation="Sehr geehrte Damen und Herren,",
         sections=sections,
+    )
+
+
+@mcp.tool()
+async def draft_arbeitsvertrag(
+    filename_slug: str,
+    branch_key: str,
+    title: str,
+    employer_block: str,
+    employee_block: str,
+    clauses_json: str,
+) -> dict[str, Any]:
+    """Save an employment contract draft (.docx) strictly into the isolated KI-Verwaltung compartment."""
+    clauses = json.loads(clauses_json) if clauses_json.strip() else []
+    return await create_hr_arbeitsvertrag_impl(
+        filename_slug=filename_slug,
+        branch_key=branch_key,
+        title=title,
+        employer_block=employer_block,
+        employee_block=employee_block,
+        clauses=clauses,
+    )
+
+
+@mcp.tool()
+async def draft_arbeitszeugnis(
+    filename_slug: str,
+    branch_key: str,
+    title: str,
+    intro_paragraph: str,
+    duties_bullets_json: str,
+    evaluation_paragraphs_json: str,
+    closing_paragraph: str,
+) -> dict[str, Any]:
+    """Save a qualified reference letter (.docx) strictly into the isolated KI-Verwaltung compartment."""
+    duties = json.loads(duties_bullets_json) if duties_bullets_json.strip() else []
+    evals = json.loads(evaluation_paragraphs_json) if evaluation_paragraphs_json.strip() else []
+    return await create_hr_arbeitszeugnis_impl(
+        filename_slug=filename_slug,
+        branch_key=branch_key,
+        title=title,
+        intro_paragraph=intro_paragraph,
+        duties_bullets=duties,
+        evaluation_paragraphs=evals,
+        closing_paragraph=closing_paragraph,
     )
 
 

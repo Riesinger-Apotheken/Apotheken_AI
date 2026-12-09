@@ -20,10 +20,15 @@ class Settings(BaseSettings):
     lemonade_rerank_model: str = "bge-reranker-v2-m3-GGUF"
     lemonade_whisper_model: str = "Whisper-Large-v3-Turbo"
 
-    # Google Gemini (optional until GEMINI_API_KEY is supplied)
+    # Google Gemini (primary + automatic model cascade)
     gemini_api_key: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    gemini_model: str = "gemini-2.5-pro"
+    gemini_model: str = "gemini-4-carbon"
+    gemini_fallback_models: list[str] = [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+    ]
 
     # Nextcloud (outbound HTTPS via reverse proxy)
     nextcloud_url: str = "https://nextcloud.apo-riesinger.de"

@@ -28,6 +28,7 @@ from apotheken_ai.orchestrator.workflows import (
     inbox_watcher_loop,
     run_admin_doc_job,
     run_agent_chat,
+    run_hr_doc_job,
     run_presentation_job,
     run_scribe_job,
 )
@@ -111,9 +112,27 @@ class ScribeJobRequest(BaseModel):
 
 class AdminDocJobRequest(BaseModel):
     doc_type: str = "retax_einspruch"
+    branch: str = "wertingen"
     title_hint: str = ""
     instructions: str
     reference_nc_path: str = ""
+
+
+class HrDocJobRequest(BaseModel):
+    hr_type: str = "arbeitsvertrag"  # "arbeitsvertrag" | "arbeitszeugnis" | "zwischenzeugnis"
+    branch: str = "wertingen"
+    position: str = "PTA (Pharmazeutisch-technische/r Assistent/in)"
+    weekly_hours: str = "40"
+    fixed_term: str = "unbefristet"
+    tariff_mode: str = "Orientierung am Bundesrahmentarifvertrag ADEXA/ADA"
+    overall_grade: int = Field(default=1, ge=1, le=4)
+    key_duties: list[str] = Field(default_factory=list)
+    performance_notes: str = ""
+    local_pii: dict[str, str] = Field(default_factory=dict)
+
+
+class BootstrapRequest(BaseModel):
+    force_master: bool = False
 
 
 class IngestRequest(BaseModel):
@@ -183,8 +202,8 @@ async def api_register_agent(agent: AgentDefinition) -> dict[str, Any]:
 
 
 @app.post("/api/bootstrap", dependencies=[Depends(verify_api_key)])
-async def api_bootstrap() -> dict[str, Any]:
-    return await bootstrap_nextcloud_brain()
+async def api_bootstrap(req: BootstrapRequest | None = None) -> dict[str, Any]:
+    return await bootstrap_nextcloud_brain(force_master=bool(req and req.force_master))
 
 
 @app.post("/api/rag/ingest", dependencies=[Depends(verify_api_key)])
@@ -216,6 +235,13 @@ async def api_start_scribe_job(req: ScribeJobRequest) -> dict[str, Any]:
 async def api_start_admin_doc_job(req: AdminDocJobRequest) -> dict[str, Any]:
     job = create_job("admin_doc", req.model_dump())
     asyncio.create_task(run_admin_doc_job(job))
+    return {"job_id": job.job_id, "status": job.status}
+
+
+@app.post("/api/jobs/hr-doc", dependencies=[Depends(verify_api_key)])
+async def api_start_hr_doc_job(req: HrDocJobRequest) -> dict[str, Any]:
+    job = create_job("hr_doc", req.model_dump())
+    asyncio.create_task(run_hr_doc_job(job))
     return {"job_id": job.job_id, "status": job.status}
 
 

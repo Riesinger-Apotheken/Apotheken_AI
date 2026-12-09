@@ -13,29 +13,43 @@ from apotheken_ai.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9\s]{10,30}\b")
 
 
 def strip_thinking(text: str) -> str:
     return THINK_RE.sub("", text or "").strip()
 
 
+def redact_accidental_pii(text: str) -> str:
+    """Scrub accidental personal emails or IBANs before sending non-HR context to cloud models."""
+    out = EMAIL_RE.sub("[E-MAIL-ENTFERNT]", text or "")
+    out = IBAN_RE.sub("[IBAN-ENTFERNT]", out)
+    return out
+
+
 def extract_json_block(text: str) -> Any:
-    """Parse JSON from an LLM reply, stripping <think> tags and markdown fences."""
+    """Parse the first valid JSON object/array from an LLM reply."""
     cleaned = strip_thinking(text)
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+    fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        match = re.search(r"(\{.*\}|\[.*\])", cleaned, flags=re.DOTALL)
-        if not match:
-            raise
-        return json.loads(match.group(1))
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(cleaned):
+            if ch in ("{", "["):
+                try:
+                    obj, _ = decoder.raw_decode(cleaned, idx)
+                    return obj
+                except json.JSONDecodeError:
+                    continue
+        raise
 
 
 class ModelRouter:
-    """Routes AI requests between local Lemonade Server (privacy-locked) and Gemini."""
+    """Routes AI requests between local Lemonade Server (privacy-locked) and Gemini cascade."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -45,17 +59,29 @@ class ModelRouter:
             timeout=600.0,
             max_retries=0,
         )
+        self.gemini_key = (self.settings.gemini_api_key or "").strip().strip('"').strip("'")
         self.gemini_client: AsyncOpenAI | None = (
             AsyncOpenAI(
                 base_url=self.settings.gemini_base_url,
-                api_key=self.settings.gemini_api_key,
+                api_key=self.gemini_key,
                 timeout=180.0,
+                max_retries=0,
             )
-            if self.settings.gemini_api_key
+            if self.gemini_key
             else None
         )
 
-    def resolve_route(self, privacy: str = "local_only", prefer_frontier: bool = False, fast: bool = False) -> tuple[str, str]:
+    def gemini_cascade(self) -> list[str]:
+        candidates = [self.settings.gemini_model, *self.settings.gemini_fallback_models]
+        seen: list[str] = []
+        for m in candidates:
+            if m and m not in seen:
+                seen.append(m)
+        return seen
+
+    def resolve_route(
+        self, privacy: str = "local_only", prefer_frontier: bool = False, fast: bool = False
+    ) -> tuple[str, str]:
         """Return (provider, model_id). Strictly enforces local_only privacy."""
         if privacy == "local_only":
             model = self.settings.lemonade_fast_model if fast else self.settings.lemonade_chat_model
@@ -68,11 +94,37 @@ class ModelRouter:
         return ("lemonade", model)
 
     async def ping_lemonade(self) -> dict[str, Any]:
-        health_url = self.settings.lemonade_base_url.rstrip("/").removesuffix("/v1") + "/api/v1/health"
+        health_url = (
+            self.settings.lemonade_base_url.rstrip("/").removesuffix("/v1") + "/api/v1/health"
+        )
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(health_url)
             resp.raise_for_status()
             return resp.json()
+
+    async def _call_lemonade(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        max_tokens: int,
+        enable_thinking: bool,
+        provider_label: str = "lemonade",
+    ) -> dict[str, Any]:
+        resp = await self.lemonade_client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body={"chat_template_kwargs": {"enable_thinking": enable_thinking}},
+        )
+        raw_text = resp.choices[0].message.content or ""
+        return {
+            "provider": provider_label,
+            "model": model,
+            "raw_text": raw_text,
+            "text": strip_thinking(raw_text),
+        }
 
     async def chat(
         self,
@@ -83,47 +135,125 @@ class ModelRouter:
         temperature: float = 0.3,
         max_tokens: int = 4096,
         enable_thinking: bool = False,
+        response_format_json: bool = False,
     ) -> dict[str, Any]:
-        provider, model = self.resolve_route(privacy=privacy, prefer_frontier=prefer_frontier, fast=fast)
-        client = self.gemini_client if provider == "gemini" else self.lemonade_client
+        provider, model = self.resolve_route(
+            privacy=privacy, prefer_frontier=prefer_frontier, fast=fast
+        )
 
-        try:
-            kwargs: dict[str, Any] = {}
-            if provider == "lemonade":
-                kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
-            resp = await client.chat.completions.create(
-                model=model,
+        if provider == "gemini" and self.gemini_client is not None:
+            last_err: Exception | None = None
+            for gem_model in self.gemini_cascade():
+                try:
+                    kwargs: dict[str, Any] = {}
+                    if response_format_json:
+                        kwargs["response_format"] = {"type": "json_object"}
+                    resp = await self.gemini_client.chat.completions.create(
+                        model=gem_model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    )
+                    raw_text = resp.choices[0].message.content or ""
+                    return {
+                        "provider": "gemini",
+                        "model": gem_model,
+                        "raw_text": raw_text,
+                        "text": strip_thinking(raw_text),
+                    }
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning(
+                        "Gemini model %s unavailable (%s); trying next in cascade.",
+                        gem_model,
+                        str(exc)[:180],
+                    )
+                    continue
+
+            logger.warning(
+                "All Gemini cascade models failed (%s); falling back to local Lemonade Qwen.",
+                last_err,
+            )
+            return await self._call_lemonade(
+                model=self.settings.lemonade_chat_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                **kwargs,
+                enable_thinking=enable_thinking,
+                provider_label="lemonade-fallback",
             )
-            raw_text = resp.choices[0].message.content or ""
-            return {
-                "provider": provider,
-                "model": model,
-                "raw_text": raw_text,
-                "text": strip_thinking(raw_text),
-            }
-        except Exception as exc:
-            if provider == "gemini":
-                logger.warning("Gemini call failed (%s); falling back to local Lemonade Qwen.", exc)
-                fallback_model = self.settings.lemonade_chat_model
-                resp = await self.lemonade_client.chat.completions.create(
-                    model=fallback_model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    extra_body={"chat_template_kwargs": {"enable_thinking": enable_thinking}},
+
+        return await self._call_lemonade(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            enable_thinking=enable_thinking,
+            provider_label="lemonade",
+        )
+
+    async def gemini_grounded_research(self, query: str) -> dict[str, Any]:
+        """Try native Gemini Google Search Grounding; cleanly returns empty if quota-gated."""
+        if not self.gemini_key:
+            return {"grounded": False, "model": "", "text": "", "sources": []}
+
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            for gem_model in self.gemini_cascade():
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{gem_model}:generateContent?key={self.gemini_key}"
                 )
-                raw_text = resp.choices[0].message.content or ""
-                return {
-                    "provider": "lemonade-fallback",
-                    "model": fallback_model,
-                    "raw_text": raw_text,
-                    "text": strip_thinking(raw_text),
+                payload = {
+                    "contents": [
+                        {
+                            "parts": [
+                                {
+                                    "text": (
+                                        f"Recherchiere faktenbasiert und detailliert auf Deutsch für eine "
+                                        f"Apotheken-Fortbildung (ABDA/BAK-Leitlinien, aktuelle Studien, "
+                                        f"rechtliche Rahmenbedingungen in Deutschland):\n{query}"
+                                    )
+                                }
+                            ]
+                        }
+                    ],
+                    "tools": [{"google_search": {}}],
                 }
-            raise
+                try:
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code != 200:
+                        logger.info(
+                            "Gemini grounded search on %s returned HTTP %s; skipping.",
+                            gem_model,
+                            resp.status_code,
+                        )
+                        continue
+                    data = resp.json()
+                    cand = (data.get("candidates") or [{}])[0]
+                    parts = cand.get("content", {}).get("parts", [])
+                    text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                    chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
+                    sources = [
+                        {
+                            "title": ch.get("web", {}).get("title", ""),
+                            "url": ch.get("web", {}).get("uri", ""),
+                        }
+                        for ch in chunks
+                        if ch.get("web", {}).get("uri")
+                    ]
+                    if text:
+                        return {
+                            "grounded": True,
+                            "model": gem_model,
+                            "text": text,
+                            "sources": sources,
+                        }
+                except Exception as exc:
+                    logger.info("Grounded search exception on %s: %s", gem_model, exc)
+                    continue
+
+        return {"grounded": False, "model": "", "text": "", "sources": []}
 
     async def embed(self, texts: list[str], batch_size: int = 16) -> list[list[float]]:
         vectors: list[list[float]] = []
@@ -137,7 +267,9 @@ class ModelRouter:
                 for item in sorted(resp.data, key=lambda x: x.index):
                     vectors.append(item.embedding)
             except Exception as exc:
-                logger.warning("Embedding batch failed (%s); retrying individually with shorter chunks", exc)
+                logger.warning(
+                    "Embedding batch failed (%s); retrying individually with shorter chunks", exc
+                )
                 for t in batch:
                     resp = await self.lemonade_client.embeddings.create(
                         model=self.settings.lemonade_embed_model,

@@ -43,7 +43,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Check orchestrator, Lemonade, Nextcloud, and Qdrant health")
-    sub.add_parser("bootstrap", help="Create Master PPTX template and onboarding skeleton")
+    p_boot = sub.add_parser("bootstrap", help="Create Master PPTX template and onboarding skeleton")
+    p_boot.add_argument("--force-master", action="store_true")
     sub.add_parser("ingest-initial", help="Index QMS_Fortbildungen, pDL_Informationen, Bestellungen")
 
     p_pres = sub.add_parser("make-presentation", help="Run unattended research + PPTX generation")
@@ -60,12 +61,42 @@ def main() -> int:
     p_scribe.add_argument("--category", default="hv")
     p_scribe.add_argument("--wait", action="store_true")
 
-    p_admin = sub.add_parser("admin-doc", help="Generate administrative .docx into Staging")
+    p_admin = sub.add_parser("admin-doc", help="Generate DIN-5008 administrative .docx into Staging")
     p_admin.add_argument("--type", default="retax_einspruch")
+    p_admin.add_argument("--branch", default="wertingen")
     p_admin.add_argument("--title", default="")
     p_admin.add_argument("--instructions", required=True)
     p_admin.add_argument("--ref", default="")
     p_admin.add_argument("--wait", action="store_true")
+
+    p_hrc = sub.add_parser("hr-contract", help="Draft Arbeitsvertrag into isolated KI-Verwaltung (Zero-PII)")
+    p_hrc.add_argument("--branch", default="wertingen")
+    p_hrc.add_argument("--position", required=True)
+    p_hrc.add_argument("--hours", default="40")
+    p_hrc.add_argument("--term", default="unbefristet")
+    p_hrc.add_argument("--first-name", required=True)
+    p_hrc.add_argument("--last-name", required=True)
+    p_hrc.add_argument("--salutation", default="Frau")
+    p_hrc.add_argument("--birth-date", default="[Geburtsdatum]")
+    p_hrc.add_argument("--address", default="[Adresse]")
+    p_hrc.add_argument("--start-date", default="[Eintrittsdatum]")
+    p_hrc.add_argument("--salary", default="[Bruttogehalt]")
+    p_hrc.add_argument("--wait", action="store_true")
+
+    p_hrz = sub.add_parser("hr-zeugnis", help="Draft Arbeitszeugnis into isolated KI-Verwaltung (Zero-PII)")
+    p_hrz.add_argument("--type", choices=["arbeitszeugnis", "zwischenzeugnis"], default="arbeitszeugnis")
+    p_hrz.add_argument("--branch", default="wertingen")
+    p_hrz.add_argument("--position", required=True)
+    p_hrz.add_argument("--grade", type=int, choices=[1, 2, 3, 4], default=1)
+    p_hrz.add_argument("--duties", default="")
+    p_hrz.add_argument("--notes", default="")
+    p_hrz.add_argument("--first-name", required=True)
+    p_hrz.add_argument("--last-name", required=True)
+    p_hrz.add_argument("--salutation", default="Frau")
+    p_hrz.add_argument("--birth-date", default="[Geburtsdatum]")
+    p_hrz.add_argument("--start-date", default="[Eintrittsdatum]")
+    p_hrz.add_argument("--end-date", default="[Austrittsdatum]")
+    p_hrz.add_argument("--wait", action="store_true")
 
     p_agent = sub.add_parser("create-agent", help="Register a new field specialist agent")
     p_agent.add_argument("--id", required=True)
@@ -90,7 +121,11 @@ def main() -> int:
             return 0 if r.status_code == 200 else 1
 
         if args.cmd == "bootstrap":
-            r = client.post(f"{base}/api/bootstrap", headers=_headers())
+            r = client.post(
+                f"{base}/api/bootstrap",
+                headers=_headers(),
+                json={"force_master": args.force_master},
+            )
             r.raise_for_status()
             print(json.dumps(r.json(), indent=2, ensure_ascii=False))
             return 0
@@ -157,9 +192,68 @@ def main() -> int:
                 headers=_headers(),
                 json={
                     "doc_type": args.type,
+                    "branch": args.branch,
                     "title_hint": args.title,
                     "instructions": args.instructions,
                     "reference_nc_path": args.ref,
+                },
+            )
+            r.raise_for_status()
+            data = r.json()
+            print(json.dumps(data, indent=2))
+            if args.wait:
+                final = _wait_job(client, base, data["job_id"])
+                print(json.dumps(final, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "hr-contract":
+            r = client.post(
+                f"{base}/api/jobs/hr-doc",
+                headers=_headers(),
+                json={
+                    "hr_type": "arbeitsvertrag",
+                    "branch": args.branch,
+                    "position": args.position,
+                    "weekly_hours": args.hours,
+                    "fixed_term": args.term,
+                    "local_pii": {
+                        "first_name": args.first_name,
+                        "last_name": args.last_name,
+                        "salutation": args.salutation,
+                        "birth_date": args.birth_date,
+                        "address": args.address,
+                        "start_date": args.start_date,
+                        "gross_salary_eur": args.salary,
+                    },
+                },
+            )
+            r.raise_for_status()
+            data = r.json()
+            print(json.dumps(data, indent=2))
+            if args.wait:
+                final = _wait_job(client, base, data["job_id"])
+                print(json.dumps(final, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "hr-zeugnis":
+            r = client.post(
+                f"{base}/api/jobs/hr-doc",
+                headers=_headers(),
+                json={
+                    "hr_type": args.type,
+                    "branch": args.branch,
+                    "position": args.position,
+                    "overall_grade": args.grade,
+                    "key_duties": [x.strip() for x in args.duties.split(",") if x.strip()],
+                    "performance_notes": args.notes,
+                    "local_pii": {
+                        "first_name": args.first_name,
+                        "last_name": args.last_name,
+                        "salutation": args.salutation,
+                        "birth_date": args.birth_date,
+                        "start_date": args.start_date,
+                        "end_date": args.end_date,
+                    },
                 },
             )
             r.raise_for_status()

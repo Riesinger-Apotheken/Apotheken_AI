@@ -40,7 +40,10 @@ def format_three_speed_sop(
     category: str,
     tldr_checklist: list[str],
     detailed_guide_md: str,
-    ai_privacy: str = "local_only",
+    concrete_examples_md: str = "",
+    pitfalls_table_md: str = "",
+    onboarding_quiz_md: str = "",
+    ai_privacy: str = "public_ok",
     source_ref: str = "",
     status: str = "review",
 ) -> str:
@@ -49,7 +52,7 @@ def format_three_speed_sop(
     roles_yaml = ", ".join(roles) if roles else "Mitarbeiter"
     checklist_md = "\n".join(f"- [ ] {item}" for item in tldr_checklist) or "- [ ] Ablauf prüfen"
 
-    return (
+    sections = [
         f"---\n"
         f'title: "{title}"\n'
         f"status: {status}\n"
@@ -65,10 +68,23 @@ def format_three_speed_sop(
         f"## 1. 30-Sekunden-Checkliste (für den HV-Tisch / Alltag)\n"
         f"{checklist_md}\n\n"
         f"## 2. 5-Minuten-Leitfaden für neue Mitarbeiter\n"
-        f"{detailed_guide_md.strip()}\n\n"
-        f"---\n"
-        f"*Automatisch erstellt durch Riesinger KI-Scribe. Bitte vor Übernahme ins offizielle Handbuch fachlich prüfen.*\n"
+        f"{detailed_guide_md.strip()}\n"
+    ]
+    if concrete_examples_md.strip():
+        sections.append(f"\n## 3. Konkrete Praxis- & Rechenbeispiele\n{concrete_examples_md.strip()}\n")
+    if pitfalls_table_md.strip():
+        sections.append(f"\n## 4. Häufige Stolperfallen & Lösungen\n{pitfalls_table_md.strip()}\n")
+    if onboarding_quiz_md.strip():
+        sections.append(
+            f"\n## 5. Kurz-Check für neue Mitarbeitende\n"
+            f"<details>\n<summary>Wissenstest aufklappen (3 Fragen zur Selbstkontrolle)</summary>\n\n"
+            f"{onboarding_quiz_md.strip()}\n\n</details>\n"
+        )
+    sections.append(
+        "\n---\n*Automatisch erstellt & fachlich gegengeprüft durch Riesinger KI-Scribe. "
+        "Bitte vor Übernahme ins offizielle Handbuch durch Apotheken-/Filialleitung freigeben.*\n"
     )
+    return "".join(sections)
 
 
 async def nc_list_files_impl(path: str = "KI-Workspace") -> list[dict[str, Any]]:
@@ -98,7 +114,10 @@ async def nc_write_staged_sop_impl(
     category: str,
     tldr_checklist: list[str],
     detailed_guide_md: str,
-    ai_privacy: str = "local_only",
+    concrete_examples_md: str = "",
+    pitfalls_table_md: str = "",
+    onboarding_quiz_md: str = "",
+    ai_privacy: str = "public_ok",
     source_ref: str = "",
 ) -> dict[str, str]:
     nc = NextcloudClient()
@@ -109,6 +128,9 @@ async def nc_write_staged_sop_impl(
         category=category,
         tldr_checklist=tldr_checklist,
         detailed_guide_md=detailed_guide_md,
+        concrete_examples_md=concrete_examples_md,
+        pitfalls_table_md=pitfalls_table_md,
+        onboarding_quiz_md=onboarding_quiz_md,
         ai_privacy=ai_privacy,
         source_ref=source_ref,
         status="review",

@@ -2,8 +2,8 @@ id: auto_scribe
 name: "Auto-Scribe & Onboarding-Architekt"
 field: "Prozessdokumentation & Einarbeitung"
 description: "Verwandelt bestehende QMS-Dateien, Stichpunkte, Sprachnotizen und jeden neu erstellten KI-Workflow automatisch in verständliche 3-Speed-SOPs im Riesinger-Handbuch."
-privacy: local_only
-prefer_frontier: false
+privacy: public_ok
+prefer_frontier: true
 allowed_roles: ["Mitarbeiter", "Apotheker", "PTA", "PKA"]
 mcp_tools:
   - mcp-nextcloud

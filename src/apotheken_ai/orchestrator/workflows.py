@@ -7,10 +7,18 @@ import logging
 from pathlib import PurePosixPath
 from typing import Any
 
-from apotheken_ai.clients.model_router import ModelRouter, extract_json_block
+from apotheken_ai.clients.model_router import (
+    ModelRouter,
+    extract_json_block,
+    redact_accidental_pii,
+)
 from apotheken_ai.clients.nextcloud import NextcloudClient
 from apotheken_ai.clients.research import gather_topic_sources
-from apotheken_ai.mcp_servers.mcp_admin_docs import create_admin_docx_impl
+from apotheken_ai.mcp_servers.mcp_admin_docs import (
+    create_din5008_docx_impl,
+    create_hr_arbeitsvertrag_impl,
+    create_hr_arbeitszeugnis_impl,
+)
 from apotheken_ai.mcp_servers.mcp_brain_rag import brain_ingest_path_impl, brain_query_impl
 from apotheken_ai.mcp_servers.mcp_nextcloud import (
     nc_log_missing_knowledge_impl,
@@ -20,15 +28,60 @@ from apotheken_ai.mcp_servers.mcp_nextcloud import (
 from apotheken_ai.mcp_servers.mcp_presentations import build_presentation_deck_impl
 from apotheken_ai.orchestrator.jobs import JobRecord, append_log, save_job
 from apotheken_ai.orchestrator.registry import AgentDefinition, get_agent, list_agents
+from apotheken_ai.templates.corporate_docx import apply_local_pii_placeholders, get_branch
 from apotheken_ai.templates.master_pptx import ensure_master_template
 
 logger = logging.getLogger(__name__)
 
 
-async def bootstrap_nextcloud_brain() -> dict[str, Any]:
+async def _chat_json(
+    router: ModelRouter,
+    messages: list[dict[str, Any]],
+    privacy: str,
+    prefer_frontier: bool,
+    temperature: float = 0.2,
+    max_tokens: int = 4096,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Call router.chat and parse JSON, performing 1 automatic syntax-repair call if malformed."""
+    reply = await router.chat(
+        messages=messages,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        response_format_json=True,
+    )
+    try:
+        return extract_json_block(reply["text"]), reply
+    except json.JSONDecodeError as err:
+        logger.warning("JSON parse failed (%s); attempting 1 auto-repair pass.", err)
+        repair_reply = await router.chat(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Du bist ein JSON-Syntax-Reparaturwerkzeug. Gib ausschließlich ein einziges valides JSON-Objekt zurück, ohne Markdown oder Kommentare.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Das folgende JSON hat einen Syntaxfehler ({err}). "
+                        f"Repariere es inhaltlich unverändert zu gültigem JSON:\n\n{reply['text'][:18000]}"
+                    ),
+                },
+            ],
+            privacy=privacy,
+            prefer_frontier=prefer_frontier,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            response_format_json=True,
+        )
+        return extract_json_block(repair_reply["text"]), repair_reply
+
+
+async def bootstrap_nextcloud_brain(force_master: bool = False) -> dict[str, Any]:
     """Seed branded Master PPTX template and initial onboarding hub pages."""
     nc = NextcloudClient()
-    master_path = await ensure_master_template(nc, force=False)
+    master_path = await ensure_master_template(nc, force=force_master)
 
     onboarding_pages = {
         "KI-Workspace/10_Riesinger-Handbuch/00_Start-Hier-Onboarding/Willkommen-Ueberblick.md": (
@@ -82,8 +135,8 @@ async def bootstrap_nextcloud_brain() -> dict[str, Any]:
             "- **`01_KI-Review-Staging/`**: Hier landen alle fertigen Präsentationen (`.pptx`), "
             "SOP-Entwürfe (`.md`) und Verwaltungsdokumente (`.docx` für EuroOffice) zur Prüfung.\n"
             "- **`10_Riesinger-Handbuch/`**: Geprüfte, freigegebene Abläufe für das gesamte Team.\n\n"
-            "> **Datenschutz:** Lohn-, Personal- und vertrauliche Verwaltungsdaten (`Apothekenverwaltung`) "
-            "sind technisch komplett vom KI-System getrennt.\n"
+            "> **Datenschutz:** Lohn-, Personal- und Vertragsdaten (`Apothekenverwaltung` & `KI-Verwaltung`) "
+            "sind technisch komplett vom Mitarbeiter-KI-Bereich getrennt.\n"
         ),
     }
 
@@ -92,7 +145,6 @@ async def bootstrap_nextcloud_brain() -> dict[str, Any]:
         if not await nc.exists(path):
             await nc.upload_markdown(path, content)
             written.append(path)
-        # Also mirror into Collective Riesinger-Handbuch so Collectives UI shows it immediately
         coll_path = f"Riesinger-Handbuch/{PurePosixPath(path).name}"
         if not await nc.exists(coll_path):
             try:
@@ -104,13 +156,13 @@ async def bootstrap_nextcloud_brain() -> dict[str, Any]:
 
 
 async def run_presentation_job(job: JobRecord) -> None:
-    """Unattended research + branded 16:9 PowerPoint deck + source briefing pipeline."""
+    """Two-pass Gemini Slide Architect + BAK Clinical Reviewer presentation pipeline."""
     job.status = "running"
     save_job(job)
 
     topic = job.params["topic"]
     audience = job.params.get("audience", "Apotheker, PTA & PKA")
-    slide_count = int(job.params.get("slide_count", 8))
+    slide_count = int(job.params.get("slide_count", 7))
     extra_notes = job.params.get("extra_notes", "")
 
     agent = get_agent("deep_research_presenter")
@@ -119,91 +171,154 @@ async def run_presentation_job(job: JobRecord) -> None:
     router = ModelRouter()
 
     try:
-        append_log(job, f"Starte Literatur- und Web-Recherche zu: {topic}")
-        sources = await gather_topic_sources(topic)
-        append_log(job, f"{len(sources)} externe Quellen gefunden (EuropePMC/Wikipedia).")
+        append_log(job, f"Starte multimodale Recherche zu: {topic}")
+        # Multi-query external + internal research
+        short_kw = " ".join(
+            w for w in topic.replace(":", " ").replace("–", " ").split() if len(w) > 3
+        )[:90]
+        sources = await gather_topic_sources(short_kw)
+        grounded = await router.gemini_grounded_research(topic)
+        if grounded.get("grounded"):
+            append_log(
+                job,
+                f"Google Search Grounding aktiv ({grounded['model']}, {len(grounded['sources'])} Quellen).",
+            )
+        else:
+            append_log(
+                job,
+                f"Literaturrecherche abgeschlossen ({len(sources)} EuropePMC/Wikipedia-Treffer; Gemini-Wissen aktiv).",
+            )
 
-        # Check internal Brain RAG (safe, verified only)
         rag_hits = await brain_query_impl(
-            question=topic, user_roles=["Apotheker", "PTA", "PKA"], top_k=4
+            question=topic, user_roles=["Apotheker", "PTA", "PKA"], top_k=6
         )
         append_log(job, f"{len(rag_hits)} interne Nextcloud-Kontexttreffer geladen.")
 
-        ext_ctx = "\n\n".join(
-            f"- [{s.source_type}] **{s.title}** ({s.url})\n  {s.snippet}"
-            for s in sources
-        ) or "Keine externen Treffer; fundiertes pharmazeutisches Fachwissen anwenden."
+        ext_parts = []
+        if grounded.get("text"):
+            ext_parts.append(f"### Google Search Grounding:\n{grounded['text'][:3500]}")
+        for s in sources:
+            ext_parts.append(f"- [{s.source_type}] **{s.title}** ({s.url})\n  {s.snippet}")
+        ext_ctx = "\n\n".join(ext_parts) or "Aktuelle deutsche ABDA-/BAK-Standards & Leitlinien anwenden."
 
         int_ctx = "\n\n".join(
-            f"- [{h['nc_path']}]: {h['excerpt'][:500]}"
-            for h in rag_hits
+            f"- [{h['nc_path']}]: {redact_accidental_pii(h['excerpt'][:550])}" for h in rag_hits
         ) or "Keine spezifischen internen Dokumente vorhanden."
 
-        prompt = (
-            f"Erstelle ein vollständiges Schulungs- und Präsentationskonzept auf Deutsch.\n"
+        author_prompt = (
+            f"Erstelle eine praxisnahe, fachlich hochpräzise Schulungspräsentation auf Deutsch für die Riesinger Apotheken.\n"
             f"Thema: {topic}\n"
             f"Zielgruppe: {audience}\n"
-            f"Gewünschte Inhaltsfolien (ohne Titelfolie): {slide_count}\n"
+            f"Anzahl Inhaltsfolien (ohne Titelfolie): {slide_count}\n"
             f"Zusatzhinweise: {extra_notes or 'Keine'}\n\n"
             f"EXTERNE QUELLEN:\n{ext_ctx}\n\n"
             f"INTERNES APOTHEKENWISSEN:\n{int_ctx}\n\n"
-            f"Antworte AUSSCHLIESSLICH mit validem JSON im folgenden Schema:\n"
+            f"GESTALTUNGSREGELN (STRIKT EINHALTEN):\n"
+            f"1. Nutze vielfältige visuelle Layouts statt reiner Textwände — verwende im Deck mindestens "
+            f"   'hero_cards', 'process_steps', 'table', 'callout_bullets', 'two_column' und am Ende 'takeaway'.\n"
+            f"2. JEDE Folie MUSS konkreten, inhaltsreichen Text haben (niemals leere Folien!).\n"
+            f"3. Formuliere Bullets nach dem Muster 'Schlagwort: präzise Kernaussage (max. 14 Wörter)'.\n"
+            f"4. Achte strikt auf deutsche pharmazeutische Vorgaben (z. B. bei pDL Blutdruck: 3 Messungen im "
+            f"   Abstand von 1-2 Min., Mittelwert aus 2. und 3. Messung; Durchführung durch Apotheker UND PTA; "
+            f"   Ergebnis-Übergabe an Patient/Arzt, NICHT an KV).\n\n"
+            f"Antworte AUSSCHLIESSLICH mit validem JSON:\n"
             f"{{\n"
             f'  "title": "Präsentationstitel",\n'
             f'  "subtitle": "Untertitel mit Zielgruppe",\n'
             f'  "executive_summary": "Kurzzusammenfassung (3-5 Sätze)",\n'
             f'  "slides": [\n'
             f'    {{\n'
-            f'      "layout": "bullets | two_column | process_steps | takeaway | section",\n'
-            f'      "title": "Folientitel",\n'
-            f'      "subtitle": "Kurzer Kontext",\n'
-            f'      "bullets": ["Punkt 1 (max 15 Wörter)", "Punkt 2", "Punkt 3"],\n'
-            f'      "left_title": "Optional bei two_column",\n'
+            f'      "layout": "callout_bullets | hero_cards | process_steps | table | two_column | takeaway",\n'
+            f'      "category_tag": "Kurzer Themen-Tag",\n'
+            f'      "title": "Aussagekräftiger Folientitel",\n'
+            f'      "subtitle": "Einordnender Untertitel",\n'
+            f'      "bullets": ["Schlagwort: Inhalt", "..."],\n'
+            f'      "callout_title": "Für callout_bullets: Sidebar-Titel",\n'
+            f'      "callout_bullets": ["Praxis-Tipp 1", "Praxis-Tipp 2"],\n'
+            f'      "cards": [{{"badge": "01", "title": "Kartentitel", "body": "2-3 prägnante Sätze"}}],\n'
+            f'      "table_headers": ["Spalte 1", "Spalte 2", "Spalte 3"],\n'
+            f'      "table_rows": [["Wert 1", "Wert 2", "Wert 3"]],\n'
+            f'      "left_title": "Bei two_column: Links",\n'
             f'      "left_bullets": [],\n'
-            f'      "right_title": "Optional bei two_column",\n'
+            f'      "right_title": "Bei two_column: Rechts",\n'
             f'      "right_bullets": [],\n'
-            f'      "speaker_notes": "Ausführliche Sprechernotizen für den Vortragenden (3-5 Sätze)."\n'
+            f'      "speaker_notes": "Ausführliche Moderations- und Fachnotizen (4-6 Sätze)."\n'
             f"    }}\n"
             f"  ]\n"
             f"}}"
         )
 
-        append_log(job, "Synthetisiere Folienstruktur und Sprechernotizen via KI-Router...")
-        reply = await router.chat(
+        append_log(job, "Pass 1: Entwerfe strukturierte Folien mit Gemini...")
+        draft_json, draft_reply = await _chat_json(
+            router,
             messages=[
                 {
                     "role": "system",
-                    "content": (
-                        agent.system_prompt
-                        if agent
-                        else "Du bist ein pharmazeutischer Fortbildungs- und Präsentationsexperte."
-                    ),
+                    "content": agent.system_prompt if agent else "Du bist Apotheken-Fortbildungsexperte.",
                 },
-                {"role": "user", "content": prompt},
+                {"role": "user", "content": author_prompt},
             ],
             privacy=privacy,
             prefer_frontier=prefer_frontier,
             temperature=0.25,
-            max_tokens=4096,
+            max_tokens=6144,
         )
-        append_log(job, f"Modell-Antwort erhalten ({reply['provider']} / {reply['model']}).")
 
-        deck_json = extract_json_block(reply["text"])
+        # Pass 2: Clinical & Didactic QA Reviewer
+        append_log(job, f"Pass 2: Fachliche & didaktische Qualitätsprüfung ({draft_reply['model']})...")
+        critic_prompt = (
+            f"Prüfe folgenden Präsentationsentwurf zum Thema '{topic}' als leitender Apotheker & BAK-Fortbildungsprüfer.\n"
+            f"Korrigiere konsequent ALLE fachlichen & sprachlichen Fehler:\n"
+            f"- 3 Blutdruckmessungen im Abstand von 1–2 Min., Mittelwert aus 2. und 3. Messung.\n"
+            f"- Durchführung durch Apotheker UND geschulte PTA; Abrechnung über Nacht- und Notdienstfonds (NNF) mittels Sonderbeleg (NICHT KV, NICHT NRF).\n"
+            f"- Reines, natürliches Deutsch ohne Anglizismen (z. B. 'PKV' statt 'PKW', 'Blutdruck' statt 'Blood-Pressure').\n"
+            f"- Stelle sicher, dass KEINE Folie leer ist und die passenden Felder gefüllt sind: "
+            f"  'process_steps' -> 'bullets', 'two_column' -> 'left_bullets'/'right_bullets', "
+            f"  'table' -> 'table_headers'/'table_rows', 'hero_cards' -> 'cards', 'takeaway' -> 'bullets'.\n\n"
+            f"ENTWURF JSON:\n{json.dumps(draft_json, ensure_ascii=False)}\n\n"
+            f'Gib das vollständige JSON-Objekt {{"title": "...", "subtitle": "...", "executive_summary": "...", "slides": [...]}} zurück (keine bloße Liste).'
+        )
+        deck_json, final_reply = await _chat_json(
+            router,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Du bist ein strenger pharmazeutischer Fachprüfer für deutsche Apotheken-Fortbildungen.",
+                },
+                {"role": "user", "content": critic_prompt},
+            ],
+            privacy=privacy,
+            prefer_frontier=prefer_frontier,
+            temperature=0.15,
+            max_tokens=6144,
+        )
+        if isinstance(deck_json, list):
+            base_meta = draft_json if isinstance(draft_json, dict) else {}
+            deck_json = {
+                "title": base_meta.get("title") or topic,
+                "subtitle": base_meta.get("subtitle") or audience,
+                "executive_summary": base_meta.get("executive_summary", ""),
+                "slides": deck_json,
+            }
         slides = deck_json.get("slides", [])
         if not slides:
             raise ValueError("LLM lieferte leeres Folien-Array.")
 
+        grounding_links = "\n".join(
+            f"- [{s.get('title') or s['url']}]({s['url']})" for s in grounded.get("sources", [])
+        )
         sources_md = (
             f"# Quellen & Briefing: {deck_json.get('title', topic)}\n\n"
             f"**Zielgruppe:** {audience}  \n"
-            f"**Erstellt durch:** {reply['provider']} (`{reply['model']}`)  \n"
+            f"**Erstellt durch:** {final_reply['provider']} (`{final_reply['model']}`, Two-Pass QA)  \n"
             f"**Datum:** {dt.date.today().isoformat()}\n\n"
             f"## Zusammenfassung\n{deck_json.get('executive_summary', '')}\n\n"
-            f"## Externe Recherche-Quellen\n{ext_ctx}\n\n"
-            f"## Verknüpftes internes Apothekenwissen\n{int_ctx}\n"
+            f"## Externe Recherche-Quellen\n{ext_ctx}\n"
+            + (f"\n### Verifizierte Web-Links\n{grounding_links}\n" if grounding_links else "")
+            + f"\n## Verknüpftes internes Apothekenwissen\n{int_ctx}\n"
         )
 
-        append_log(job, f"Rendere gebrandete PowerPoint-Datei ({len(slides) + 1} Folien)...")
+        append_log(job, f"Rendere Executive-PowerPoint ({len(slides) + 1} Folien)...")
         out = await build_presentation_deck_impl(
             topic_slug=slugify(topic),
             title=deck_json.get("title", topic),
@@ -214,8 +329,8 @@ async def run_presentation_job(job: JobRecord) -> None:
         job.status = "completed"
         job.result = {
             **out,
-            "provider": reply["provider"],
-            "model": reply["model"],
+            "provider": final_reply["provider"],
+            "model": final_reply["model"],
         }
         append_log(job, f"Fertig! Abgelegt unter: {out['pptx_path']}")
     except Exception as exc:
@@ -226,7 +341,7 @@ async def run_presentation_job(job: JobRecord) -> None:
 
 
 async def run_scribe_job(job: JobRecord) -> None:
-    """Convert an existing QMS file, rough note, audio memo, or new workflow into a 3-Speed SOP."""
+    """Two-Pass Gemini Author + Senior Pharmacist Math/Logic QA Critic for 3-Speed SOPs."""
     job.status = "running"
     save_job(job)
 
@@ -239,6 +354,8 @@ async def run_scribe_job(job: JobRecord) -> None:
     nc = NextcloudClient()
     router = ModelRouter()
     agent = get_agent("auto_scribe")
+    privacy = agent.privacy if agent else "public_ok"
+    prefer_frontier = agent.prefer_frontier if agent else True
 
     try:
         source_label = nc_source_path or "Direkte Eingabe"
@@ -255,34 +372,73 @@ async def run_scribe_job(job: JobRecord) -> None:
         if not raw_text.strip():
             raise ValueError("Kein Text aus Quelldokument oder Eingabe vorhanden.")
 
-        prompt = (
-            f"Verwandle folgenden Prozess-/QMS-Inhalt in eine klare, einsteigerfreundliche 3-Speed-SOP "
-            f"für das Riesinger-Apotheken-Handbuch.\n"
+        safe_source_text = redact_accidental_pii(raw_text[:18000])
+
+        author_prompt = (
+            f"Verwandle folgenden internen QMS-/Prozess-Text in eine erstklassige, einsteigerfreundliche "
+            f"SOP für das Riesinger-Apotheken-Handbuch.\n"
             f"Titel-Hinweis: {title_hint or nc_source_path or 'Neuer Prozess'}\n"
             f"Kategorie: {category}\n"
             f"Zielrollen: {', '.join(roles)}\n\n"
-            f"QUELLTEXT:\n{raw_text[:18000]}\n\n"
+            f"QUELLTEXT:\n{safe_source_text}\n\n"
+            f"ANFORDERUNGEN:\n"
+            f"1. Bewahre JEDE Zahlen-, Rabatt-, Grenz- und Benennungsregel EXAKT wie im Quelltext "
+            f"   (prüfe z. B. genau, wann 100% Rabatt vs. 42 € Abzug gilt: Kassenhöchstbetrag SGB XI = 42 €/Monat -> "
+            f"   Warenwert <= 42 € = 100% Auftragsrabatt [0 € Eigenanteil]; Warenwert > 42 € = 42 € Abzug bei Total [Kunde zahlt Differenz]).\n"
+            f"2. Ergänze 2–3 konkrete Rechen-/Praxisbeispiele mit echten Euro-Beträgen.\n"
+            f"3. Erstelle eine Markdown-Tabelle für häufige Stolperfallen.\n"
+            f"4. Erstelle 3 kurze Selbstkontroll-Fragen inkl. Antworten für neue PTA/PKA.\n\n"
             f"Antworte AUSSCHLIESSLICH mit validem JSON:\n"
             f"{{\n"
-            f'  "title": "Verständlicher SOP-Titel",\n'
+            f'  "title": "Klarer SOP-Titel",\n'
             f'  "slug": "kurzer-dateiname-ohne-umlaute",\n'
-            f'  "roles": ["Mitarbeiter", "PTA"],\n'
-            f'  "tldr_checklist": ["Schritt 1...", "Schritt 2...", "Schritt 3...", "Schritt 4..."],\n'
-            f'  "detailed_guide_md": "### Warum machen wir das?\\n...\\n\\n### Schritt-für-Schritt-Ablauf\\n...\\n\\n### Häufige Stolperfallen & Ansprechpartner\\n..."\n'
+            f'  "roles": ["Mitarbeiter", "PTA", "PKA", "Apotheker"],\n'
+            f'  "tldr_checklist": ["Knackiger Checkpunkt 1", "Checkpunkt 2", "Checkpunkt 3", "Checkpunkt 4"],\n'
+            f'  "detailed_guide_md": "### Warum machen wir das?\\n...\\n\\n### Schritt-für-Schritt-Ablauf\\n...\\n\\n### Zuständigkeiten & ADG-Verweis\\n...",\n'
+            f'  "concrete_examples_md": "- **Beispiel 1 (...):** ...\\n- **Beispiel 2 (...):** ...",\n'
+            f'  "pitfalls_table_md": "| Stolperfalle | Auswirkung | Richtige Lösung |\\n|---|---|---|\\n| ... | ... | ... |",\n'
+            f'  "onboarding_quiz_md": "1. **Frage:** ... **Antwort:** ...\\n2. **Frage:** ... **Antwort:** ...\\n3. **Frage:** ... **Antwort:** ..."\n'
             f"}}"
         )
 
-        append_log(job, "Erstelle 3-Speed-SOP mit lokalem Qwen 3.8 - 27B...")
-        reply = await router.chat(
+        append_log(job, "Pass 1: Erstelle SOP-Entwurf...")
+        draft_json, draft_reply = await _chat_json(
+            router,
             messages=[
                 {"role": "system", "content": agent.system_prompt if agent else "Du bist Auto-Scribe."},
-                {"role": "user", "content": prompt},
+                {"role": "user", "content": author_prompt},
             ],
-            privacy="local_only",
+            privacy=privacy,
+            prefer_frontier=prefer_frontier,
             temperature=0.2,
-            max_tokens=3072,
+            max_tokens=4096,
         )
-        parsed = extract_json_block(reply["text"])
+
+        append_log(job, f"Pass 2: Logik- & Rechen-Audit gegen Originaltext ({draft_reply['model']})...")
+        qa_prompt = (
+            f"Vergleiche den folgenden SOP-Entwurf ZEILE FÜR ZEILE mit dem Original-Quelltext.\n"
+            f"Prüfe besonders: Sind Schwellenwerte, < / > Logik, Prozent- vs. Euro-Abzüge, Namensformate "
+            f"und alle Praxisbeispiele zu 100% widerspruchsfrei und rechnerisch richtig?\n"
+            f"Falls auch nur eine Zahl oder Bedingung verdreht wurde, korrigiere sie im JSON!\n\n"
+            f"ORIGINAL-QUELLTEXT:\n{safe_source_text}\n\n"
+            f"SOP-ENTWURF JSON:\n{json.dumps(draft_json, ensure_ascii=False)}\n\n"
+            f"Gib das geprüfte, korrigierte JSON im exakt gleichen Schema zurück."
+        )
+        parsed, final_reply = await _chat_json(
+            router,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Du bist ein pingeliger Apotheken-QMS-Prüfer. Dein Fokus liegt auf Fehlerfreiheit bei Zahlen, Rabattlogik und Prozessregeln.",
+                },
+                {"role": "user", "content": qa_prompt},
+            ],
+            privacy=privacy,
+            prefer_frontier=prefer_frontier,
+            temperature=0.1,
+            max_tokens=4096,
+        )
+
         out = await nc_write_staged_sop_impl(
             slug=parsed.get("slug") or slugify(title_hint or "sop-entwurf"),
             title=parsed.get("title") or title_hint or "Prozess-SOP",
@@ -290,11 +446,14 @@ async def run_scribe_job(job: JobRecord) -> None:
             category=category,
             tldr_checklist=parsed.get("tldr_checklist") or [],
             detailed_guide_md=parsed.get("detailed_guide_md") or "",
-            ai_privacy="local_only",
+            concrete_examples_md=parsed.get("concrete_examples_md") or "",
+            pitfalls_table_md=parsed.get("pitfalls_table_md") or "",
+            onboarding_quiz_md=parsed.get("onboarding_quiz_md") or "",
+            ai_privacy=privacy,
             source_ref=source_label,
         )
         job.status = "completed"
-        job.result = {**out, "model": reply["model"]}
+        job.result = {**out, "provider": final_reply["provider"], "model": final_reply["model"]}
         append_log(job, f"SOP-Entwurf gespeichert: {out['staged_path']}")
     except Exception as exc:
         logger.exception("Scribe job failed")
@@ -304,18 +463,20 @@ async def run_scribe_job(job: JobRecord) -> None:
 
 
 async def run_admin_doc_job(job: JobRecord) -> None:
-    """Draft an administrative pharmacy .docx document into Nextcloud Staging."""
+    """Draft a DIN 5008 pharmacy letter/admin document with Two-Pass Legal/QMS QA."""
     job.status = "running"
     save_job(job)
 
     doc_type = job.params.get("doc_type", "retax_einspruch")
+    branch_key = job.params.get("branch", "wertingen")
     instructions = job.params.get("instructions", "")
     title_hint = job.params.get("title_hint", "")
     reference_nc_path = job.params.get("reference_nc_path", "")
+    privacy = job.params.get("privacy", "public_ok")
 
     router = ModelRouter()
     nc = NextcloudClient()
-    agent = get_agent("admin_backoffice")
+    branch = get_branch(branch_key)
 
     try:
         ref_context = ""
@@ -326,53 +487,322 @@ async def run_admin_doc_job(job: JobRecord) -> None:
         rag_hits = await brain_query_impl(
             question=f"{doc_type} {title_hint} {instructions[:200]}",
             user_roles=["Mitarbeiter", "Apotheker", "Verwaltung"],
-            top_k=3,
+            top_k=4,
         )
-        rag_ctx = "\n".join(f"- [{h['nc_path']}]: {h['excerpt'][:400]}" for h in rag_hits)
+        rag_ctx = "\n".join(
+            f"- [{h['nc_path']}]: {redact_accidental_pii(h['excerpt'][:450])}" for h in rag_hits
+        )
+
+        safe_instr = redact_accidental_pii(instructions)
+        safe_ref = redact_accidental_pii(ref_context)
 
         prompt = (
-            f"Erstelle einen professionellen deutschen Dokument-Entwurf für die Apothekenverwaltung.\n"
+            f"Erstelle einen rechtssicheren, professionellen deutschen DIN-5008-Geschäftsbrief-Entwurf.\n"
+            f"Absender-Filiale: {branch.title}, {branch.street}, {branch.zip_code} {branch.city}\n"
             f"Dokumenttyp: {doc_type}\n"
             f"Titel-Hinweis: {title_hint}\n"
-            f"Auftrag / Stichpunkte:\n{instructions}\n\n"
-            f"INTERNE REFERENZVORLAGE:\n{ref_context or 'Keine'}\n\n"
-            f"WEITERE QMS-HINWEISE:\n{rag_ctx or 'Keine'}\n\n"
+            f"Auftrag / Sachverhalt:\n{safe_instr}\n\n"
+            f"INTERNE QMS-REFERENZ:\n{safe_ref or 'Keine'}\n\n"
+            f"WEITERE INTERNE HINWEISE:\n{rag_ctx or 'Keine'}\n\n"
+            f"FACHLICHE VORGABEN:\n"
+            f"- Bei Retax-Einsprüchen: Prüfe die interne QMS-Schwelle (Bearbeitung ab 20 €), "
+            f"  argumentiere präzise mit dem Rahmenvertrag nach § 129 SGB V (insb. § 3 / § 6 Heilung formaler Fehler, "
+            f"  Unverhältnismäßigkeit von Nullretaxationen) und § 17 Abs. 5 ApBetrO (ärztliche Rücksprache & Dokumentation).\n"
+            f"- Verwende klare, höflich-bestimmte Geschäftssprache und markiere fehlende Einzelfalldaten sauber mit [Platzhalter].\n\n"
             f"Antworte AUSSCHLIESSLICH mit validem JSON:\n"
             f"{{\n"
-            f'  "title": "Dokumenttitel",\n'
+            f'  "subject": "Prägnante Betreffzeile",\n'
             f'  "filename_slug": "kurzer-dateiname",\n'
-            f'  "metadata_fields": {{"Betreff": "...", "Apotheke": "Riesinger Apotheken", "Datum": "{dt.date.today().isoformat()}"}},\n'
+            f'  "recipient_lines": ["Empfängername / Krankenkasse", "Abteilung", "Straße / Postfach", "PLZ Ort"],\n'
+            f'  "meta_fields": {{"Ihr Zeichen": "[Aktenzeichen]", "Rezept-Nr. / Beleg": "[Nr.]", "Datum": "{dt.date.today().strftime("%d.%m.%Y")}"}},\n'
+            f'  "salutation": "Sehr geehrte Damen und Herren,",\n'
             f'  "sections": [\n'
-            f'    {{"heading": "Sachverhalt / Ausgangslage", "body": "..."}},\n'
-            f'    {{"heading": "Begründung / Maßnahmen", "body": "..."}},\n'
-            f'    {{"heading": "Nächste Schritte / Anlagen", "body": "..."}}\n'
-            f"  ]\n"
+            f'    {{"heading": "", "body": "Einleitungsabsatz mit klarem Sachverhalt..."}},\n'
+            f'    {{"heading": "Rechtliche und pharmazeutische Würdigung", "body": "..."}},\n'
+            f'    {{"heading": "Antrag / Ergebnis", "body": "..."}}\n'
+            f"  ],\n"
+            f'  "attachments": ["Anlage 1...", "Anlage 2..."]\n'
             f"}}"
         )
 
-        append_log(job, "Generiere Verwaltungsdokument mit lokalem Qwen 3.8 - 27B...")
-        reply = await router.chat(
+        append_log(job, "Pass 1: Erstelle DIN-5008-Entwurf...")
+        draft_json, draft_reply = await _chat_json(
+            router,
             messages=[
-                {"role": "system", "content": agent.system_prompt if agent else "Du bist Admin-Assistent."},
+                {
+                    "role": "system",
+                    "content": "Du bist erfahrener Apotheken-Justiziar und Verwaltungsleiter in Deutschland.",
+                },
                 {"role": "user", "content": prompt},
             ],
-            privacy="local_only",
+            privacy=privacy,
+            prefer_frontier=True,
             temperature=0.2,
-            max_tokens=3072,
+            max_tokens=4096,
         )
-        parsed = extract_json_block(reply["text"])
-        out = await create_admin_docx_impl(
+
+        append_log(job, f"Pass 2: Juristische & QMS-Endkontrolle ({draft_reply['model']})...")
+        parsed, qa_reply = await _chat_json(
+            router,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Du prüfst deutsche Apotheken-Schreiben auf korrekte Normzitate (§ 129 SGB V, Rahmenvertrag, § 17 ApBetrO), QMS-Konformität und professionellen DIN-5008-Stil.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Prüfe und verbessere folgenden Briefentwurf (Sachverhalt: {safe_instr}):\n"
+                        f"{json.dumps(draft_json, ensure_ascii=False)}\n"
+                        f"Gib das finale JSON im gleichen Schema zurück."
+                    ),
+                },
+            ],
+            privacy=privacy,
+            prefer_frontier=True,
+            temperature=0.1,
+            max_tokens=4096,
+        )
+
+        out = await create_din5008_docx_impl(
             doc_type=doc_type,
             filename_slug=parsed.get("filename_slug") or slugify(title_hint or doc_type),
-            title=parsed.get("title") or title_hint or doc_type,
-            metadata_fields=parsed.get("metadata_fields") or {},
+            branch_key=branch.key,
+            recipient_lines=parsed.get("recipient_lines") or [],
+            meta_fields=parsed.get("meta_fields") or {},
+            subject=parsed.get("subject") or title_hint or doc_type,
+            salutation=parsed.get("salutation") or "Sehr geehrte Damen und Herren,",
             sections=parsed.get("sections") or [],
+            attachments=parsed.get("attachments") or [],
         )
         job.status = "completed"
-        job.result = {**out, "model": reply["model"]}
-        append_log(job, f"Admin-Dokument erstellt: {out['docx_path']}")
+        job.result = {**out, "provider": qa_reply["provider"], "model": qa_reply["model"]}
+        append_log(job, f"DIN-5008-Dokument erstellt: {out['docx_path']}")
     except Exception as exc:
         logger.exception("Admin doc job failed")
+        job.status = "failed"
+        job.error = str(exc)
+        append_log(job, f"FEHLER: {exc}")
+
+
+async def run_hr_doc_job(job: JobRecord) -> None:
+    """Zero-PII Hybrid Pipeline for Arbeitsverträge & Arbeitszeugnisse in KI-Verwaltung/.
+
+    CRITICAL INVARIANT: Real employee PII (names, birth dates, addresses, salary) is NEVER sent to
+    Gemini or any cloud API. Gemini drafts and audits using {{PLACEHOLDER}} tokens only; local
+    Python substitutes PII strictly in memory before uploading to Nextcloud KI-Verwaltung/.
+    """
+    job.status = "running"
+    save_job(job)
+
+    hr_type = job.params.get("hr_type", "arbeitsvertrag")
+    branch_key = job.params.get("branch", "wertingen")
+    position = job.params.get("position", "PTA (Pharmazeutisch-technische/r Assistent/in)")
+    weekly_hours = str(job.params.get("weekly_hours", "40"))
+    fixed_term = job.params.get("fixed_term", "unbefristet")
+    tariff_mode = job.params.get("tariff_mode", "Orientierung am Bundesrahmentarifvertrag ADEXA/ADA")
+    overall_grade = int(job.params.get("overall_grade", 1))
+    key_duties = job.params.get("key_duties") or []
+    performance_notes = redact_accidental_pii(job.params.get("performance_notes", ""))
+    local_pii = job.params.get("local_pii") or {}
+
+    branch = get_branch(branch_key)
+    router = ModelRouter()
+
+    first_name = (local_pii.get("first_name") or "[Vorname]").strip()
+    last_name = (local_pii.get("last_name") or "[Nachname]").strip()
+    salutation = (local_pii.get("salutation") or "Frau").strip()  # "Frau" | "Herr" | ""
+    full_name = f"{first_name} {last_name}".strip()
+
+    # Local-only placeholder map — NEVER included in prompts
+    pii_map = {
+        "{{VORNAME}}": first_name,
+        "{{NACHNAME}}": last_name,
+        "{{VOLLER_NAME}}": full_name,
+        "{{ANREDE}}": salutation,
+        "{{HERR_FRAU}}": salutation or "Herr/Frau",
+        "{{GEBURTSDATUM}}": (local_pii.get("birth_date") or "[Geburtsdatum]").strip(),
+        "{{ADRESSE}}": (local_pii.get("address") or "[Straße, PLZ Ort]").strip(),
+        "{{EINTRITTSDATUM}}": (local_pii.get("start_date") or "[Eintrittsdatum]").strip(),
+        "{{AUSTRITTSDATUM}}": (local_pii.get("end_date") or "[Austrittsdatum]").strip(),
+        "{{BRUTTOGEHALT}}": (local_pii.get("gross_salary_eur") or "[Bruttogehalt]").strip(),
+        "{{WOCHENSTUNDEN}}": weekly_hours,
+        "{{FILIALE_NAME}}": branch.title,
+        "{{FILIALE_ADRESSE}}": f"{branch.street}, {branch.zip_code} {branch.city}",
+    }
+
+    try:
+        agent = get_agent("hr_personal")
+        sys_prompt = (
+            agent.system_prompt
+            if agent
+            else "Du bist deutscher Arbeitsrechts- & Apotheken-Personalexperte."
+        )
+
+        if hr_type == "arbeitsvertrag":
+            append_log(job, "Pass 1: Erstelle anonymisiertes Arbeitsvertrags-Template via Gemini...")
+            prompt = (
+                f"Erstelle einen vollständigen, professionellen deutschen Arbeitsvertrag für eine Apotheke.\n"
+                f"WICHTIG: Verwende AUSSCHLIESSLICH folgende Platzhalter für Personendaten (keine echten Namen erfinden):\n"
+                f"Arbeitnehmer: {{{{ANREDE}}}} {{{{VOLLER_NAME}}}}, geb. am {{{{GEBURTSDATUM}}}}, wohnhaft {{{{ADRESSE}}}}\n"
+                f"Arbeitgeber: Riesinger Apotheken, {{{{FILIALE_NAME}}}}, {{{{FILIALE_ADRESSE}}}}\n"
+                f"Eckdaten:\n"
+                f"- Position / Berufsbild: {position}\n"
+                f"- Befristung: {fixed_term}\n"
+                f"- Eintrittsdatum: {{{{EINTRITTSDATUM}}}}\n"
+                f"- Arbeitszeit: {{{{WOCHENSTUNDEN}}}} Stunden/Woche (inkl. möglicher Einsatz in Filialen des Filialverbunds & Notdienstregelung)\n"
+                f"- Vergütung: {{{{BRUTTOGEHALT}}}} EUR brutto/Monat ({tariff_mode})\n"
+                f"- Besondere Apotheken-Klauseln: Probezeit (6 Monate), § 203 StGB / DSGVO-Schweigepflicht, "
+                f"Urlaubsanspruch, Entgeltfortzahlung, Nebentätigkeit, Kündigungsfristen (§ 622 BGB / Tarif), "
+                f"Nachweisgesetz, Schlussbestimmungen/Schriftform.\n\n"
+                f"Antworte AUSSCHLIESSLICH mit validem JSON:\n"
+                f"{{\n"
+                f'  "title": "ARBEITSVERTRAG ({position})",\n'
+                f'  "employer_block": "Riesinger Apotheken\\n{{{{FILIALE_NAME}}}}\\n{{{{FILIALE_ADRESSE}}}}\\nvertreten durch die Apothekenleitung",\n'
+                f'  "employee_block": "{{{{ANREDE}}}} {{{{VOLLER_NAME}}}}\\ngeb. am {{{{GEBURTSDATUM}}}}\\n{{{{ADRESSE}}}}",\n'
+                f'  "clauses": [\n'
+                f'    {{"heading": "§ 1 Beginn und Art der Tätigkeit", "body": "..."}}\n'
+                f"  ]\n"
+                f"}}"
+            )
+            draft_json, draft = await _chat_json(
+                router,
+                messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}],
+                privacy="public_ok",
+                prefer_frontier=True,
+                temperature=0.15,
+                max_tokens=6144,
+            )
+
+            append_log(job, f"Pass 2: Arbeitsrechtliche Prüfung (NachweisG, § 203 StGB, BGB) via {draft['model']}...")
+            final_template, qa = await _chat_json(
+                router,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Du bist Fachanwalt für deutsches Arbeitsrecht mit Schwerpunkt Apothekenrecht.",
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Prüfe folgenden anonymisierten Arbeitsvertragsentwurf auf rechtliche Lücken, "
+                            f"unwirksame Pauschalklauseln und vollständige Erhaltung aller {{{{PLACEHOLDER}}}}-Tokens:\n"
+                            f"{json.dumps(draft_json, ensure_ascii=False)}\n"
+                            f"Gib das geprüfte JSON im exakt gleichen Schema zurück."
+                        ),
+                    },
+                ],
+                privacy="public_ok",
+                prefer_frontier=True,
+                temperature=0.1,
+                max_tokens=6144,
+            )
+            # Local-only PII substitution
+            hydrated = apply_local_pii_placeholders(final_template, pii_map)
+            slug = f"arbeitsvertrag-{slugify(last_name)}-{slugify(first_name)}"
+            out = await create_hr_arbeitsvertrag_impl(
+                filename_slug=slug,
+                branch_key=branch.key,
+                title=hydrated.get("title", f"Arbeitsvertrag {position}"),
+                employer_block=hydrated.get("employer_block", branch.title),
+                employee_block=hydrated.get("employee_block", full_name),
+                clauses=hydrated.get("clauses") or [],
+            )
+            job.status = "completed"
+            job.result = {**out, "provider": qa["provider"], "model": qa["model"], "pii_local_only": True}
+            append_log(job, f"Arbeitsvertrag in KI-Verwaltung erstellt: {out['docx_path']}")
+
+        else:  # "arbeitszeugnis" or "zwischenzeugnis"
+            is_interim = hr_type == "zwischenzeugnis"
+            doc_heading = "QUALIFIZIERTES ZWISCHENZEUGNIS" if is_interim else "QUALIFIZIERTES ARBEITSZEUGNIS"
+            grade_map = {
+                1: "Note 1 (sehr gut) — 'stets zu unserer vollsten Zufriedenheit'",
+                2: "Note 2 (gut) — 'stets zu unserer vollen Zufriedenheit'",
+                3: "Note 3 (befriedigend) — 'zu unserer vollen Zufriedenheit'",
+                4: "Note 4 (ausreichend) — 'zu unserer Zufriedenheit'",
+            }
+            grade_desc = grade_map.get(overall_grade, grade_map[1])
+            duties_str = ", ".join(key_duties) if key_duties else "Kundenberatung im Handverkauf, Rezeptprüfung, Labor/Rezeptur, Warenwirtschaft"
+
+            append_log(job, "Pass 1: Entwerfe anonymisiertes Arbeitszeugnis mit authentischer Zeugnissprache...")
+            prompt = (
+                f"Erstelle ein qualifiziertes deutsches {doc_heading} für eine Apotheke.\n"
+                f"WICHTIG: Verwende AUSSCHLIESSLICH diese Platzhalter (keine echten Namen):\n"
+                f"- Name: {{{{ANREDE}}}} {{{{VOLLER_NAME}}}} (Nachname: {{{{NACHNAME}}}})\n"
+                f"- Grammatikalische Anrede/Pronomen: '{salutation or 'Frau/Herr'}' — schreibe durchgehend natürliche Pronomen passend zu '{salutation or 'Frau/Herr'}' (KEIN 'sie/er' oder 'ihr/sein'!)\n"
+                f"- Geburtsdatum: {{{{GEBURTSDATUM}}}}\n"
+                f"- Beschäftigungszeitraum: ab {{{{EINTRITTSDATUM}}}}"
+                + ("" if is_interim else " bis {{AUSTRITTSDATUM}}")
+                + f"\n- Einsatzort: {{{{FILIALE_NAME}}}}, {{{{FILIALE_ADRESSE}}}}\n"
+                f"- Position: {position}\n"
+                f"- Hauptaufgaben: {duties_str}\n"
+                f"- Leistungs- & Führungsnote: {grade_desc}\n"
+                f"- Zusätzliche Schwerpunkte (anonymisiert): {performance_notes or 'Keine'}\n\n"
+                f"ZEUGNIS-VORGABEN:\n"
+                f"- Keine verbotenen Geheimcodes, wohlwollend und wahrheitsgemäß nach § 109 GewO.\n"
+                f"- Klare Struktur: Einleitung mit Werdegang -> Spiegelstriche Aufgabenbereich -> "
+                f"  Leistungsbeurteilung (Fachwissen, Arbeitsweise, Belastbarkeit, Arbeitserfolg, Verhalten gegenüber "
+                f"  Apothekenleitung, Team und Patienten/Ärzten) -> Gesamtnote -> Schlussformel (Dank, ggf. Bedauern, Zukunftswünsche).\n\n"
+                f"Antworte AUSSCHLIESSLICH mit validem JSON:\n"
+                f"{{\n"
+                f'  "title": "{doc_heading}",\n'
+                f'  "intro_paragraph": "...",\n'
+                f'  "duties_bullets": ["Aufgabe 1", "Aufgabe 2", "Aufgabe 3", "Aufgabe 4"],\n'
+                f'  "evaluation_paragraphs": ["Fachkompetenz & Arbeitsweise...", "Belastbarkeit & Gesamtleistung...", "Verhalten & Zusammenarbeit..."],\n'
+                f'  "closing_paragraph": "..."\n'
+                f"}}"
+            )
+            draft_json, draft = await _chat_json(
+                router,
+                messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}],
+                privacy="public_ok",
+                prefer_frontier=True,
+                temperature=0.2,
+                max_tokens=4096,
+            )
+
+            append_log(job, f"Pass 2: Zeugnissprache- & Notenkonsistenz-Audit ({draft['model']})...")
+            final_template, qa = await _chat_json(
+                router,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Du bist Fachprüfer für deutsche Arbeitszeugnisse (§ 109 GewO).",
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Prüfe diesen Zeugnis-Entwurf für Gesamtnote '{grade_desc}':\n"
+                            f"1. Stimmt jeder Absatz (Leistung, Verhalten, Schlussformel) konsistent zur gewünschten Note?\n"
+                            f"2. Sind alle {{{{PLACEHOLDER}}}}-Tokens exakt erhalten?\n"
+                            f"3. Gibt es unfreiwillige Abwertungen oder Grammatikfehler?\n\n"
+                            f"ENTWURF:\n{json.dumps(draft_json, ensure_ascii=False)}\n"
+                            f"Gib das geprüfte JSON im exakt gleichen Schema zurück."
+                        ),
+                    },
+                ],
+                privacy="public_ok",
+                prefer_frontier=True,
+                temperature=0.1,
+                max_tokens=4096,
+            )
+            hydrated = apply_local_pii_placeholders(final_template, pii_map)
+            slug = f"{hr_type}-{slugify(last_name)}-{slugify(first_name)}"
+            out = await create_hr_arbeitszeugnis_impl(
+                filename_slug=slug,
+                branch_key=branch.key,
+                title=hydrated.get("title", doc_heading),
+                intro_paragraph=hydrated.get("intro_paragraph", ""),
+                duties_bullets=hydrated.get("duties_bullets") or [],
+                evaluation_paragraphs=hydrated.get("evaluation_paragraphs") or [],
+                closing_paragraph=hydrated.get("closing_paragraph", ""),
+            )
+            job.status = "completed"
+            job.result = {**out, "provider": qa["provider"], "model": qa["model"], "pii_local_only": True}
+            append_log(job, f"Arbeitszeugnis in KI-Verwaltung erstellt: {out['docx_path']}")
+
+    except Exception as exc:
+        logger.exception("HR doc job failed")
         job.status = "failed"
         job.error = str(exc)
         append_log(job, f"FEHLER: {exc}")
@@ -390,8 +820,7 @@ async def run_agent_chat(
     roles = user_roles or ["Mitarbeiter"]
     hits = await brain_query_impl(question=message, user_roles=roles, top_k=5)
     context_block = "\n\n".join(
-        f"[Quelle: {h['nc_path']} | Score: {h['score']}]\n{h['excerpt']}"
-        for h in hits
+        f"[Quelle: {h['nc_path']} | Score: {h['score']}]\n{h['excerpt']}" for h in hits
     )
     gap_logged = False
     if not hits or max(h["score"] for h in hits) < 0.35:
@@ -437,17 +866,6 @@ async def run_agent_chat(
 async def document_new_agent_hook(agent: AgentDefinition) -> None:
     """Auto-Scribe post-registration hook: writes onboarding docs for any new assistant/process."""
     try:
-        summary = (
-            f"Neuer KI-Assistent / Workflow eingerichtet:\n"
-            f"- ID: {agent.id}\n"
-            f"- Name: {agent.name}\n"
-            f"- Fachgebiet: {agent.field}\n"
-            f"- Beschreibung: {agent.description}\n"
-            f"- Datenschutz-Stufe: {agent.privacy}\n"
-            f"- Berechtigte Rollen: {', '.join(agent.allowed_roles)}\n"
-            f"- MCP-Werkzeuge: {', '.join(agent.mcp_tools)}\n"
-            f"- Systemauftrag:\n{agent.system_prompt}\n"
-        )
         await nc_write_staged_sop_impl(
             slug=f"ki-assistent-{agent.id}",
             title=f"KI-Assistent: {agent.name} ({agent.field})",
@@ -457,7 +875,7 @@ async def document_new_agent_hook(agent: AgentDefinition) -> None:
                 f"Zuständig für: {agent.field}",
                 f"Datenschutz-Modus: {agent.privacy}",
                 f"Nutzbar durch: {', '.join(agent.allowed_roles)}",
-                "Ergebnisse immer in KI-Workspace/01_KI-Review-Staging prüfen",
+                "Ergebnisse immer im zuständigen Staging-Ordner prüfen",
             ],
             detailed_guide_md=(
                 f"### Wofür ist dieser Assistent da?\n{agent.description}\n\n"
@@ -519,7 +937,7 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
                             {
                                 "topic": PurePosixPath(entry.name).stem.replace("-", " ").replace("_", " "),
                                 "extra_notes": text,
-                                "slide_count": 8,
+                                "slide_count": 7,
                             },
                         )
                         await nc.move_file(entry.rel_path, dst)

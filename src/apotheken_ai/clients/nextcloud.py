@@ -16,7 +16,7 @@ from apotheken_ai.config import Settings, get_settings
 
 DAV_NS = {"d": "DAV:"}
 
-FORBIDDEN_PREFIXES = (
+FORBIDDEN_ALWAYS = (
     "apothekenverwaltung",
     "martinus",
     "cosmas",
@@ -25,12 +25,16 @@ FORBIDDEN_PREFIXES = (
     "gundelfingen",
 )
 
-WRITABLE_PREFIXES = (
+FORBIDDEN_STAFF_ONLY = ("ki-verwaltung",)
+
+WRITABLE_STAFF_PREFIXES = (
     "KI-Workspace/",
     "Riesinger-Handbuch/",
     "Collectives/Riesinger-Handbuch/",
     "Kollektive/Riesinger-Handbuch/",
 )
+
+WRITABLE_VERWALTUNG_PREFIXES = WRITABLE_STAFF_PREFIXES + ("KI-Verwaltung/",)
 
 
 @dataclass
@@ -47,8 +51,9 @@ class NCEntry:
 class NextcloudClient:
     """Async WebDAV client for Nextcloud with code-enforced isolation guardrails."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, allow_verwaltung: bool = False) -> None:
         self.settings = settings or get_settings()
+        self.allow_verwaltung = allow_verwaltung
         self.base_url = self.settings.nextcloud_url.rstrip("/")
         self.user = self.settings.nextcloud_user
         self.dav_prefix = f"/remote.php/dav/files/{urllib.parse.quote(self.user)}"
@@ -66,17 +71,22 @@ class NextcloudClient:
             parts.append(part)
         norm = "/".join(parts)
         first_seg = parts[0].lower() if parts else ""
-        if first_seg in FORBIDDEN_PREFIXES:
+        if first_seg in FORBIDDEN_ALWAYS:
             raise PermissionError(
                 f"Access denied by security guardrail: '{norm}' is outside permitted Brain scope."
+            )
+        if not self.allow_verwaltung and first_seg in FORBIDDEN_STAFF_ONLY:
+            raise PermissionError(
+                f"Access denied by HR compartment guardrail: '{norm}' requires allow_verwaltung=True."
             )
         return norm
 
     def _assert_writable(self, norm_path: str) -> None:
-        if not any(norm_path == p.rstrip("/") or norm_path.startswith(p) for p in WRITABLE_PREFIXES):
+        allowed = WRITABLE_VERWALTUNG_PREFIXES if self.allow_verwaltung else WRITABLE_STAFF_PREFIXES
+        if not any(norm_path == p.rstrip("/") or norm_path.startswith(p) for p in allowed):
             raise PermissionError(
                 f"Write denied by security guardrail: '{norm_path}' is read-only. "
-                f"Writes are restricted to {WRITABLE_PREFIXES}."
+                f"Writes are restricted to {allowed}."
             )
 
     def _dav_url(self, norm_path: str, is_dir: bool = False) -> str:
@@ -313,6 +323,11 @@ def extract_text_from_bytes(raw: bytes, ext: str) -> str:
                     t = shape.text_frame.text.strip()
                     if t:
                         items.append(t)
+                elif shape.has_table:
+                    for row in shape.table.rows:
+                        r_txt = " | ".join(c.text.strip().replace("\n", " ") for c in row.cells)
+                        if r_txt.strip(" |"):
+                            items.append(r_txt)
             if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
                 notes = slide.notes_slide.notes_text_frame.text.strip()
                 if notes:
