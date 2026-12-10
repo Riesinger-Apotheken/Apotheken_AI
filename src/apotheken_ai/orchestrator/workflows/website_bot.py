@@ -572,8 +572,8 @@ async def search_medication_stock(
 async def search_pubmed_sanitized(query: str, max_results: int = 4) -> list[dict[str, str]]:
     """Strip any accidental PII before querying EuropePMC/PubMed literature."""
     redacted = redact_accidental_pii(query or "")
-    # Remove placeholder tokens like [REDACTED_NAME] before sending to public scientific search
-    clean_query = re.sub(r"\[REDACTED_[A-Z0-9_]+\]", " ", redacted)
+    # Remove placeholder tokens (English and German redaction tags) before sending to public scientific search
+    clean_query = re.sub(r"\[(?:REDACTED_[A-Z0-9_]+|[A-ZÄÖÜ0-9-]+-ENTFERNT)\]", " ", redacted)
     clean_query = re.sub(r"\s+", " ", clean_query).strip()
     if len(clean_query) < 2:
         return []
@@ -703,9 +703,9 @@ async def run_website_pharmacist_chat(
     branch_title = BRANCH_TITLES.get(slug, slug.capitalize())
     router = get_router()
 
-    sanitized_msg = redact_accidental_pii((message or "").strip())
+    user_msg = (message or "").strip()
     history_turns = [
-        {"role": t["role"], "content": redact_accidental_pii(t.get("content", ""))}
+        {"role": t["role"], "content": t.get("content", "")}
         for t in (history or [])[-10:]
         if t.get("role") in ("user", "assistant") and (t.get("content") or "").strip()
     ]
@@ -721,7 +721,7 @@ async def run_website_pharmacist_chat(
     convo: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         *history_turns,
-        {"role": "user", "content": sanitized_msg},
+        {"role": "user", "content": user_msg},
     ]
 
     collected_products: list[dict[str, Any]] = []
@@ -769,7 +769,7 @@ async def run_website_pharmacist_chat(
             tool_out: Any = {}
             if fn_name == "search_public_knowledge":
                 hits = await query_website_public_kb(
-                    question=str(args.get("question") or sanitized_msg),
+                    question=str(args.get("question") or user_msg),
                     category=str(args.get("category") or ""),
                     top_k=4,
                     settings=cfg,
@@ -822,7 +822,7 @@ async def run_website_pharmacist_chat(
                 handoff_payload = {
                     "recommended": True,
                     "reason": str(args.get("reason") or "Persönliche Rücksprache mit unserem Apothekenteam"),
-                    "suggested_question": str(args.get("suggested_question") or sanitized_msg),
+                    "suggested_question": str(args.get("suggested_question") or user_msg),
                     "branch_slug": slug,
                     "branch_title": branch_title,
                 }
@@ -858,7 +858,7 @@ async def run_website_pharmacist_chat(
             handoff_payload = {
                 "recommended": True,
                 "reason": "Rückfrage an das Apothekenteam",
-                "suggested_question": sanitized_msg,
+                "suggested_question": user_msg,
                 "branch_slug": slug,
                 "branch_title": branch_title,
             }
