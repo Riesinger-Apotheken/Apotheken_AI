@@ -39,6 +39,8 @@ from apotheken_ai.orchestrator.workflows import (
     run_hr_doc_job,
     run_presentation_job,
     run_scribe_job,
+    run_website_pharmacist_chat,
+    sync_website_public_kb,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -116,6 +118,19 @@ class BearerAuthMiddleware:
             return
 
         token = auth.removeprefix("Bearer ").strip()
+        website_key = (settings.orchestrator_website_api_key or "").strip()
+        if website_key and hmac.compare_digest(token, website_key):
+            if path != "/api/public/website-chat" or method != "POST":
+                resp = JSONResponse(
+                    {"detail": "Website public token is restricted to POST /api/public/website-chat"},
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
+            scope.setdefault("state", {})["trusted_roles"] = ["PublicWebsite"]
+            await self.app(scope, receive, send)
+            return
+
         trusted_roles = _resolve_bearer_roles(token, settings)
         if trusted_roles is None:
             resp = JSONResponse({"detail": "Invalid API token"}, status_code=403)
@@ -252,6 +267,17 @@ class ChatRequest(BaseModel):
     session_id: str = ""
 
 
+class WebsiteChatTurn(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(min_length=1, max_length=2500)
+
+
+class WebsiteChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    history: list[WebsiteChatTurn] = Field(default_factory=list, max_length=12)
+    location_slug: str = "wertingen"
+
+
 @fastapi_app.get("/health")
 async def health() -> dict[str, Any]:
     router = get_router()
@@ -361,6 +387,35 @@ async def api_get_job(job_id: str) -> dict[str, Any]:
         job = load_job(job_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@fastapi_app.post("/api/public/website-chat")
+async def api_public_website_chat(req: WebsiteChatRequest) -> dict[str, Any]:
+    try:
+        return await run_website_pharmacist_chat(
+            req.message,
+            history=[t.model_dump() for t in req.history],
+            location_slug=req.location_slug,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Public website chat failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Website chat error") from exc
+
+
+@fastapi_app.post("/api/public/website-kb/sync")
+async def api_public_website_kb_sync(
+    request: Request,
+    force_reindex_all: bool = False,
+) -> dict[str, Any]:
+    trusted_roles = getattr(request.state, "trusted_roles", [])
+    if "Mitarbeiter" not in trusted_roles:
+        raise HTTPException(status_code=403, detail="Admin/Staff token required")
+    return await sync_website_public_kb(
+        force_rag_refresh=True,
+        force_reindex_all=force_reindex_all,
+    )
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
     return job.model_dump()
@@ -383,6 +438,35 @@ async def api_chat(req: ChatRequest, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@fastapi_app.post("/api/public/website-chat")
+async def api_public_website_chat(req: WebsiteChatRequest) -> dict[str, Any]:
+    try:
+        return await run_website_pharmacist_chat(
+            req.message,
+            history=[t.model_dump() for t in req.history],
+            location_slug=req.location_slug,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Public website chat failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Website chat error") from exc
+
+
+@fastapi_app.post("/api/public/website-kb/sync")
+async def api_public_website_kb_sync(
+    request: Request,
+    force_reindex_all: bool = False,
+) -> dict[str, Any]:
+    trusted_roles = getattr(request.state, "trusted_roles", [])
+    if "Mitarbeiter" not in trusted_roles:
+        raise HTTPException(status_code=403, detail="Admin/Staff token required")
+    return await sync_website_public_kb(
+        force_rag_refresh=True,
+        force_reindex_all=force_reindex_all,
+    )
 
 
 for _mount_path, _sub_app in _mcp_apps.items():

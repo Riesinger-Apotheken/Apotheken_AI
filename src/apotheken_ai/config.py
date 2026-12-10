@@ -40,11 +40,15 @@ class Settings(BaseSettings):
     # Vector DB (Qdrant on pve-agent)
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "riesinger_brain"
+    website_qdrant_collection: str = "riesinger_website_public"
+    website_kb_nc_path: str = "KI-Workspace/20_Website-Bot-Wissen"
+    website_rag_context_url: str = "https://riesinger24.de/api/rag/rag-context.md"
 
     # Orchestrator auth, concurrency & job retention
     orchestrator_api_key: str = ""
     orchestrator_staff_api_key: str = ""
     orchestrator_role_tokens_json: str = ""
+    orchestrator_website_api_key: str = ""
     gemini_timeout_seconds: float = 105.0
     local_llm_concurrency: int = 1
     cloud_llm_concurrency: int = 3

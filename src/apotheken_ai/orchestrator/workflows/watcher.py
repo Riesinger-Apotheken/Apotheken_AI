@@ -291,18 +291,41 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
     except Exception as exc:
         logger.debug("Workspace mkcol_p approval dir: %s", exc)
 
+    from apotheken_ai.config import get_settings
+    from apotheken_ai.orchestrator.workflows.website_bot import sync_website_public_kb
+
+    website_root = get_settings().website_kb_nc_path.strip().strip("/")
+    for sub in (
+        f"{website_root}/01_Eigenmarken-und-PharmaWiki",
+        f"{website_root}/02_Fortbildungen-Freigegeben",
+        f"{website_root}/03_Lieferzeiten-und-FAQ",
+    ):
+        try:
+            await nc.mkcol_p(sub)
+        except Exception as exc:
+            logger.debug("Workspace mkcol_p website KB dir %s: %s", sub, exc)
+
     seen_snapshots: dict[str, tuple[int, str]] = {}
     last_cleanup = time.monotonic()
+    last_website_sync = 0.0
 
     while not stop_event.is_set():
         await run_watcher_tick(nc, nc_hr, seen_snapshots, require_stable_poll=True)
 
-        if time.monotonic() - last_cleanup >= 1800.0:
+        now_mono = time.monotonic()
+        if (now_mono - last_website_sync) >= 60.0:
+            try:
+                await sync_website_public_kb(force_rag_refresh=False)
+            except Exception as exc:
+                logger.warning("Periodic website public KB sync failed: %s", exc)
+            last_website_sync = now_mono
+
+        if (now_mono - last_cleanup) >= 1800.0:
             try:
                 cleanup_expired_jobs()
             except Exception as exc:
                 logger.debug("Periodic job retention cleanup failed: %s", exc)
-            last_cleanup = time.monotonic()
+            last_cleanup = now_mono
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=20.0)

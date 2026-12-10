@@ -19,6 +19,10 @@ from apotheken_ai.orchestrator.workflows.watcher import (
     process_workspace_approvals,
     run_watcher_tick,
 )
+from apotheken_ai.orchestrator.workflows.website_bot import (
+    run_website_pharmacist_chat,
+    sync_website_public_kb,
+)
 
 
 def get_registered_agent_ids() -> list[str]:
@@ -39,4 +43,6 @@ __all__ = [
     "run_presentation_job",
     "run_scribe_job",
     "run_watcher_tick",
+    "run_website_pharmacist_chat",
+    "sync_website_public_kb",
 ]
