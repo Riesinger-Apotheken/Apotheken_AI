@@ -10,24 +10,16 @@ import httpx
 from openai import AsyncOpenAI
 
 from apotheken_ai.config import Settings, get_settings
+from apotheken_ai.privacy import redact_accidental_pii
 
 logger = logging.getLogger(__name__)
 
 THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
-EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9\s]{10,30}\b")
 _GEMINI_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
 def strip_thinking(text: str) -> str:
     return THINK_RE.sub("", text or "").strip()
-
-
-def redact_accidental_pii(text: str) -> str:
-    """Scrub accidental personal emails or IBANs before sending non-HR context to cloud models."""
-    out = EMAIL_RE.sub("[E-MAIL-ENTFERNT]", text or "")
-    out = IBAN_RE.sub("[IBAN-ENTFERNT]", out)
-    return out
 
 
 def extract_json_block(text: str) -> Any:
@@ -144,6 +136,14 @@ class ModelRouter:
         )
 
         if provider == "gemini" and self.gemini_client is not None:
+            if privacy != "public_ok":
+                raise PermissionError(f"Cloud Gemini call denied for privacy='{privacy}'")
+            outbound_messages = [
+                {**m, "content": redact_accidental_pii(m["content"])}
+                if isinstance(m.get("content"), str)
+                else m
+                for m in messages
+            ]
             last_err: Exception | None = None
             now = time.monotonic()
             active_models = [
@@ -156,7 +156,7 @@ class ModelRouter:
                         kwargs["response_format"] = {"type": "json_object"}
                     resp = await self.gemini_client.chat.completions.create(
                         model=gem_model,
-                        messages=messages,
+                        messages=outbound_messages,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **kwargs,
@@ -200,11 +200,12 @@ class ModelRouter:
             provider_label="lemonade",
         )
 
-    async def gemini_grounded_research(self, query: str) -> dict[str, Any]:
-        """Try native Gemini Google Search Grounding; cleanly returns empty if quota-gated."""
-        if not self.gemini_key:
+    async def gemini_grounded_research(self, query: str, privacy: str = "local_only") -> dict[str, Any]:
+        """Try native Gemini Google Search Grounding; blocked unless privacy=='public_ok'."""
+        if privacy != "public_ok" or not self.gemini_key:
             return {"grounded": False, "model": "", "text": "", "sources": []}
 
+        safe_query = redact_accidental_pii(query)
         async with httpx.AsyncClient(timeout=45.0) as client:
             for gem_model in self.gemini_cascade():
                 url = (
@@ -219,7 +220,7 @@ class ModelRouter:
                                     "text": (
                                         f"Recherchiere faktenbasiert und detailliert auf Deutsch für eine "
                                         f"Apotheken-Fortbildung (ABDA/BAK-Leitlinien, aktuelle Studien, "
-                                        f"rechtliche Rahmenbedingungen in Deutschland):\n{query}"
+                                        f"rechtliche Rahmenbedingungen in Deutschland):\n{safe_query}"
                                     )
                                 }
                             ]

@@ -5,13 +5,15 @@ import datetime as dt
 import json
 import logging
 import re
+import time
 from pathlib import PurePosixPath
 from typing import Any
 
-from apotheken_ai.clients.model_router import (
-    ModelRouter,
-    extract_json_block,
+from apotheken_ai.clients.model_router import ModelRouter, extract_json_block
+from apotheken_ai.privacy import (
+    mine_names_from_raw_text,
     redact_accidental_pii,
+    scrub_hr_value_for_cloud,
 )
 from apotheken_ai.clients.nextcloud import NextcloudClient
 from apotheken_ai.clients.research import gather_topic_sources
@@ -35,6 +37,18 @@ from apotheken_ai.templates.corporate_docx import apply_local_pii_placeholders, 
 from apotheken_ai.templates.master_pptx import ensure_master_template
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_agent_privacy(
+    agent_id: str, requested_privacy: str | None = None
+) -> tuple[AgentDefinition | None, str, bool]:
+    """Fail closed to local_only unless the registered agent explicitly allows public_ok."""
+    agent = get_agent(agent_id)
+    if agent is None:
+        return None, "local_only", False
+    if agent.privacy != "public_ok" or requested_privacy == "local_only":
+        return agent, "local_only", False
+    return agent, "public_ok", bool(agent.prefer_frontier)
 
 
 async def _chat_json(
@@ -172,19 +186,25 @@ async def run_presentation_job(job: JobRecord) -> None:
     slide_count = int(job.params.get("slide_count", 7))
     extra_notes = job.params.get("extra_notes", "")
 
-    agent = get_agent("deep_research_presenter")
-    privacy = agent.privacy if agent else "public_ok"
-    prefer_frontier = agent.prefer_frontier if agent else True
+    agent, privacy, prefer_frontier = _resolve_agent_privacy(
+        "deep_research_presenter", job.params.get("privacy")
+    )
     router = ModelRouter()
 
     try:
         append_log(job, f"Starte multimodale Recherche zu: {topic}")
-        # Multi-query external + internal research
-        short_kw = " ".join(
-            w for w in topic.replace(":", " ").replace("–", " ").split() if len(w) > 3
-        )[:90]
-        sources = await gather_topic_sources(short_kw)
-        grounded = await router.gemini_grounded_research(topic)
+        safe_topic = redact_accidental_pii(topic) if privacy == "public_ok" else topic
+        safe_extra_notes = redact_accidental_pii(extra_notes) if privacy == "public_ok" else extra_notes
+
+        if privacy == "public_ok":
+            short_kw = " ".join(
+                w for w in safe_topic.replace(":", " ").replace("–", " ").split() if len(w) > 3
+            )[:90]
+            sources = await gather_topic_sources(short_kw)
+            grounded = await router.gemini_grounded_research(safe_topic, privacy=privacy)
+        else:
+            sources = []
+            grounded = {"grounded": False, "model": "", "text": "", "sources": []}
         if grounded.get("grounded"):
             append_log(
                 job,
@@ -193,7 +213,7 @@ async def run_presentation_job(job: JobRecord) -> None:
         else:
             append_log(
                 job,
-                f"Literaturrecherche abgeschlossen ({len(sources)} EuropePMC/Wikipedia-Treffer; Gemini-Wissen aktiv).",
+                f"Literaturrecherche abgeschlossen ({len(sources)} EuropePMC/Wikipedia-Treffer; KI-Wissen aktiv).",
             )
 
         rag_hits = await brain_query_impl(
@@ -209,15 +229,16 @@ async def run_presentation_job(job: JobRecord) -> None:
         ext_ctx = "\n\n".join(ext_parts) or "Aktuelle deutsche ABDA-/BAK-Standards & Leitlinien anwenden."
 
         int_ctx = "\n\n".join(
-            f"- [{h['nc_path']}]: {redact_accidental_pii(h['excerpt'][:550])}" for h in rag_hits
+            f"- [{h['nc_path']}]: {redact_accidental_pii(h['excerpt'][:550]) if privacy == 'public_ok' else h['excerpt'][:550]}"
+            for h in rag_hits
         ) or "Keine spezifischen internen Dokumente vorhanden."
 
         author_prompt = (
             f"Erstelle eine praxisnahe, fachlich hochpräzise Schulungspräsentation auf Deutsch für die Riesinger Apotheken.\n"
-            f"Thema: {topic}\n"
+            f"Thema: {safe_topic}\n"
             f"Zielgruppe: {audience}\n"
             f"Anzahl Inhaltsfolien (ohne Titelfolie): {slide_count}\n"
-            f"Zusatzhinweise: {extra_notes or 'Keine'}\n\n"
+            f"Zusatzhinweise: {safe_extra_notes or 'Keine'}\n\n"
             f"EXTERNE QUELLEN:\n{ext_ctx}\n\n"
             f"INTERNES APOTHEKENWISSEN:\n{int_ctx}\n\n"
             f"GESTALTUNGSREGELN (STRIKT EINHALTEN):\n"
@@ -347,22 +368,21 @@ async def run_presentation_job(job: JobRecord) -> None:
         append_log(job, f"FEHLER: {exc}")
 
 
-async def run_scribe_job(job: JobRecord) -> None:
-    """Two-Pass Gemini Author + Senior Pharmacist Math/Logic QA Critic for 3-Speed SOPs."""
+async def run_scribe_job(job: JobRecord, raw_params: dict[str, Any] | None = None) -> None:
+    """Two-Pass Author + Senior Pharmacist Math/Logic QA Critic for 3-Speed SOPs."""
     job.status = "running"
     save_job(job)
 
-    nc_source_path = job.params.get("nc_source_path", "")
-    raw_text = job.params.get("raw_text", "")
-    title_hint = job.params.get("title_hint", "")
-    category = job.params.get("category", "hv")
-    roles = job.params.get("roles") or ["Mitarbeiter", "Apotheker", "PTA", "PKA"]
+    params = raw_params if raw_params is not None else job.params
+    nc_source_path = params.get("nc_source_path", "")
+    raw_text = params.get("raw_text", "")
+    title_hint = params.get("title_hint", "")
+    category = params.get("category", "hv")
+    roles = params.get("roles") or ["Mitarbeiter", "Apotheker", "PTA", "PKA"]
 
     nc = NextcloudClient()
     router = ModelRouter()
-    agent = get_agent("auto_scribe")
-    privacy = agent.privacy if agent else "public_ok"
-    prefer_frontier = agent.prefer_frontier if agent else True
+    agent, privacy, prefer_frontier = _resolve_agent_privacy("auto_scribe", params.get("privacy"))
 
     try:
         source_label = nc_source_path or "Direkte Eingabe"
@@ -379,12 +399,13 @@ async def run_scribe_job(job: JobRecord) -> None:
         if not raw_text.strip():
             raise ValueError("Kein Text aus Quelldokument oder Eingabe vorhanden.")
 
-        safe_source_text = redact_accidental_pii(raw_text[:18000])
+        safe_title_hint = redact_accidental_pii(title_hint) if privacy == "public_ok" else title_hint
+        safe_source_text = redact_accidental_pii(raw_text[:18000]) if privacy == "public_ok" else raw_text[:18000]
 
         author_prompt = (
             f"Verwandle folgenden internen QMS-/Prozess-Text in eine erstklassige, einsteigerfreundliche "
             f"SOP für das Riesinger-Apotheken-Handbuch.\n"
-            f"Titel-Hinweis: {title_hint or nc_source_path or 'Neuer Prozess'}\n"
+            f"Titel-Hinweis: {safe_title_hint or nc_source_path or 'Neuer Prozess'}\n"
             f"Kategorie: {category}\n"
             f"Zielrollen: {', '.join(roles)}\n\n"
             f"QUELLTEXT:\n{safe_source_text}\n\n"
@@ -469,18 +490,21 @@ async def run_scribe_job(job: JobRecord) -> None:
         append_log(job, f"FEHLER: {exc}")
 
 
-async def run_admin_doc_job(job: JobRecord) -> None:
-    """Draft a DIN 5008 pharmacy letter/admin document with Two-Pass Legal/QMS QA."""
+async def run_admin_doc_job(job: JobRecord, raw_params: dict[str, Any] | None = None) -> None:
+    """Draft a DIN 5008 pharmacy letter/admin document respecting admin_backoffice privacy ceiling."""
     job.status = "running"
     save_job(job)
 
-    doc_type = job.params.get("doc_type", "retax_einspruch")
-    branch_key = job.params.get("branch", "wertingen")
-    instructions = job.params.get("instructions", "")
-    title_hint = job.params.get("title_hint", "")
-    reference_nc_path = job.params.get("reference_nc_path", "")
-    privacy = job.params.get("privacy", "public_ok")
+    params = raw_params if raw_params is not None else job.params
+    doc_type = params.get("doc_type", "retax_einspruch")
+    branch_key = params.get("branch", "wertingen")
+    instructions = params.get("instructions", "")
+    title_hint = params.get("title_hint", "")
+    reference_nc_path = params.get("reference_nc_path", "")
 
+    agent, privacy, prefer_frontier = _resolve_agent_privacy(
+        "admin_backoffice", params.get("privacy")
+    )
     router = ModelRouter()
     nc = NextcloudClient()
     branch = get_branch(branch_key)
@@ -496,18 +520,26 @@ async def run_admin_doc_job(job: JobRecord) -> None:
             user_roles=["Mitarbeiter", "Apotheker", "Verwaltung"],
             top_k=4,
         )
-        rag_ctx = "\n".join(
-            f"- [{h['nc_path']}]: {redact_accidental_pii(h['excerpt'][:450])}" for h in rag_hits
-        )
-
-        safe_instr = redact_accidental_pii(instructions)
-        safe_ref = redact_accidental_pii(ref_context)
+        if privacy == "public_ok":
+            safe_title = redact_accidental_pii(title_hint)
+            safe_instr = redact_accidental_pii(instructions)
+            safe_ref = redact_accidental_pii(ref_context)
+            rag_ctx = "\n".join(
+                f"- [{h['nc_path']}]: {redact_accidental_pii(h['excerpt'][:450])}" for h in rag_hits
+            )
+        else:
+            safe_title = title_hint
+            safe_instr = instructions
+            safe_ref = ref_context
+            rag_ctx = "\n".join(
+                f"- [{h['nc_path']}]: {h['excerpt'][:450]}" for h in rag_hits
+            )
 
         prompt = (
             f"Erstelle einen rechtssicheren, professionellen deutschen DIN-5008-Geschäftsbrief-Entwurf.\n"
             f"Absender-Filiale: {branch.title}, {branch.street}, {branch.zip_code} {branch.city}\n"
             f"Dokumenttyp: {doc_type}\n"
-            f"Titel-Hinweis: {title_hint}\n"
+            f"Titel-Hinweis: {safe_title}\n"
             f"Auftrag / Sachverhalt:\n{safe_instr}\n\n"
             f"INTERNE QMS-REFERENZ:\n{safe_ref or 'Keine'}\n\n"
             f"WEITERE INTERNE HINWEISE:\n{rag_ctx or 'Keine'}\n\n"
@@ -532,18 +564,21 @@ async def run_admin_doc_job(job: JobRecord) -> None:
             f"}}"
         )
 
-        append_log(job, "Pass 1: Erstelle DIN-5008-Entwurf...")
+        mode_label = "lokal" if privacy == "local_only" else "Cloud"
+        append_log(job, f"Pass 1: Erstelle DIN-5008-Entwurf ({mode_label})...")
+        sys_p1 = (
+            agent.system_prompt
+            if agent
+            else "Du bist erfahrener Apotheken-Justiziar und Verwaltungsleiter in Deutschland."
+        )
         draft_json, draft_reply = await _chat_json(
             router,
             messages=[
-                {
-                    "role": "system",
-                    "content": "Du bist erfahrener Apotheken-Justiziar und Verwaltungsleiter in Deutschland.",
-                },
+                {"role": "system", "content": sys_p1},
                 {"role": "user", "content": prompt},
             ],
             privacy=privacy,
-            prefer_frontier=True,
+            prefer_frontier=prefer_frontier,
             temperature=0.2,
             max_tokens=4096,
         )
@@ -566,7 +601,7 @@ async def run_admin_doc_job(job: JobRecord) -> None:
                 },
             ],
             privacy=privacy,
-            prefer_frontier=True,
+            prefer_frontier=prefer_frontier,
             temperature=0.1,
             max_tokens=4096,
         )
@@ -619,19 +654,10 @@ def _build_pii_map(local_pii: dict[str, Any], branch_key: str, weekly_hours: str
 
 
 def _scrub_names(text: str, names: list[str], replacement: str = "{{NAME}}") -> str:
-    """Programmatically scrub human names before any cloud Gemini call."""
-    out = redact_accidental_pii(text or "")
-    tokens: list[str] = []
-    for n in names:
-        clean = (n or "").strip()
-        if len(clean) >= 3:
-            tokens.append(clean)
-            for part in clean.split():
-                if len(part) >= 3:
-                    tokens.append(part)
-    for tok in sorted(set(tokens), key=len, reverse=True):
-        out = re.sub(rf"\b{re.escape(tok)}\b", replacement, out, flags=re.IGNORECASE)
-    return out
+    """Backward-compatible wrapper around morphology-aware German name scrubbing."""
+    from apotheken_ai.privacy import scrub_names_morphology_aware
+
+    return scrub_names_morphology_aware(text, names, replacement=replacement)
 
 
 async def _generate_arbeitsvertrag_doc(
@@ -646,6 +672,8 @@ async def _generate_arbeitsvertrag_doc(
     first_name: str,
     last_name: str,
     extra_duties_notes: str = "",
+    privacy: str = "public_ok",
+    prefer_frontier: bool = True,
 ) -> dict[str, Any]:
     branch = get_branch(branch_key)
     full_name = pii_map["{{VOLLER_NAME}}"]
@@ -678,8 +706,8 @@ async def _generate_arbeitsvertrag_doc(
     draft_json, draft = await _chat_json(
         router,
         messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}],
-        privacy="public_ok",
-        prefer_frontier=True,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
         temperature=0.15,
         max_tokens=6144,
     )
@@ -702,8 +730,8 @@ async def _generate_arbeitsvertrag_doc(
                 ),
             },
         ],
-        privacy="public_ok",
-        prefer_frontier=True,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
         temperature=0.1,
         max_tokens=6144,
     )
@@ -735,6 +763,8 @@ async def _generate_arbeitszeugnis_doc(
     first_name: str,
     last_name: str,
     salutation: str,
+    privacy: str = "public_ok",
+    prefer_frontier: bool = True,
 ) -> dict[str, Any]:
     branch = get_branch(branch_key)
     is_interim = hr_type == "zwischenzeugnis"
@@ -783,8 +813,8 @@ async def _generate_arbeitszeugnis_doc(
     draft_json, draft = await _chat_json(
         router,
         messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}],
-        privacy="public_ok",
-        prefer_frontier=True,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
         temperature=0.2,
         max_tokens=4096,
     )
@@ -809,8 +839,8 @@ async def _generate_arbeitszeugnis_doc(
                 ),
             },
         ],
-        privacy="public_ok",
-        prefer_frontier=True,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
         temperature=0.1,
         max_tokens=4096,
     )
@@ -841,6 +871,8 @@ async def _generate_stellenbeschreibung_doc(
     pii_map: dict[str, str],
     first_name: str,
     last_name: str,
+    privacy: str = "public_ok",
+    prefer_frontier: bool = True,
 ) -> dict[str, Any]:
     branch = get_branch(branch_key)
     append_log(job, "Pass 1: Strukturiere anonymisierte Stellenbeschreibung via Gemini...")
@@ -875,8 +907,8 @@ async def _generate_stellenbeschreibung_doc(
     draft_json, draft = await _chat_json(
         router,
         messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}],
-        privacy="public_ok",
-        prefer_frontier=True,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
         temperature=0.2,
         max_tokens=4096,
     )
@@ -896,8 +928,8 @@ async def _generate_stellenbeschreibung_doc(
                 ),
             },
         ],
-        privacy="public_ok",
-        prefer_frontier=True,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
         temperature=0.1,
         max_tokens=4096,
     )
@@ -915,27 +947,39 @@ async def _generate_stellenbeschreibung_doc(
     return {**out, "provider": qa["provider"], "model": qa["model"], "pii_local_only": True}
 
 
-async def run_hr_doc_job(job: JobRecord) -> None:
+async def run_hr_doc_job(job: JobRecord, raw_params: dict[str, Any] | None = None) -> None:
     """Zero-PII Hybrid Pipeline for Arbeitsverträge, Arbeitszeugnisse & Stellenbeschreibungen."""
     job.status = "running"
     save_job(job)
 
-    hr_type = job.params.get("hr_type", "arbeitsvertrag")
-    branch_key = job.params.get("branch", "wertingen")
-    position = job.params.get("position", "PTA (Pharmazeutisch-technische/r Assistent/in)")
-    weekly_hours = str(job.params.get("weekly_hours", "40"))
-    fixed_term = job.params.get("fixed_term", "unbefristet")
-    tariff_mode = job.params.get("tariff_mode", "Orientierung am Bundesrahmentarifvertrag ADEXA/ADA")
-    overall_grade = int(job.params.get("overall_grade", 1))
-    key_duties = job.params.get("key_duties") or []
-    performance_notes = redact_accidental_pii(job.params.get("performance_notes", ""))
-    local_pii = job.params.get("local_pii") or {}
+    params = raw_params if raw_params is not None else job.params
+    hr_type = params.get("hr_type", "arbeitsvertrag")
+    branch_key = params.get("branch", "wertingen")
+    position = params.get("position", "PTA (Pharmazeutisch-technische/r Assistent/in)")
+    weekly_hours = str(params.get("weekly_hours", "40"))
+    fixed_term = params.get("fixed_term", "unbefristet")
+    tariff_mode = params.get("tariff_mode", "Orientierung am Bundesrahmentarifvertrag ADEXA/ADA")
+    overall_grade = int(params.get("overall_grade", 1))
+    key_duties = params.get("key_duties") or []
+    raw_performance_notes = str(params.get("performance_notes") or "")
+    local_pii = params.get("local_pii") or {}
 
     pii_map, first_name, last_name, salutation = _build_pii_map(local_pii, branch_key, weekly_hours)
+    safe_position = scrub_hr_value_for_cloud(position, local_pii=local_pii)
+    safe_fixed_term = scrub_hr_value_for_cloud(fixed_term, local_pii=local_pii)
+    safe_tariff_mode = scrub_hr_value_for_cloud(tariff_mode, local_pii=local_pii)
+    safe_key_duties = [
+        scrub_hr_value_for_cloud(str(d).strip(), local_pii=local_pii)
+        for d in key_duties
+        if str(d).strip()
+    ]
+    safe_performance_notes = scrub_hr_value_for_cloud(raw_performance_notes, local_pii=local_pii)
     router = ModelRouter()
 
     try:
-        agent = get_agent("hr_personal")
+        agent, privacy, prefer_frontier = _resolve_agent_privacy(
+            "hr_personal", params.get("privacy")
+        )
         sys_prompt = (
             agent.system_prompt
             if agent
@@ -948,12 +992,15 @@ async def run_hr_doc_job(job: JobRecord) -> None:
                 router=router,
                 sys_prompt=sys_prompt,
                 branch_key=branch_key,
-                position=position,
-                fixed_term=fixed_term,
-                tariff_mode=tariff_mode,
+                position=safe_position,
+                fixed_term=safe_fixed_term,
+                tariff_mode=safe_tariff_mode,
                 pii_map=pii_map,
                 first_name=first_name,
                 last_name=last_name,
+                extra_duties_notes="; ".join(safe_key_duties[:6]),
+                privacy=privacy,
+                prefer_frontier=prefer_frontier,
             )
             append_log(job, f"Arbeitsvertrag in KI-Verwaltung erstellt: {result['docx_path']}")
         elif hr_type == "stellenbeschreibung":
@@ -962,12 +1009,14 @@ async def run_hr_doc_job(job: JobRecord) -> None:
                 router=router,
                 sys_prompt=sys_prompt,
                 branch_key=branch_key,
-                position=position,
-                key_duties=key_duties,
-                goals_and_profile=performance_notes,
+                position=safe_position,
+                key_duties=safe_key_duties,
+                goals_and_profile=safe_performance_notes,
                 pii_map=pii_map,
                 first_name=first_name,
                 last_name=last_name,
+                privacy=privacy,
+                prefer_frontier=prefer_frontier,
             )
             append_log(job, f"Stellenbeschreibung in KI-Verwaltung erstellt: {result['docx_path']}")
         else:
@@ -977,14 +1026,16 @@ async def run_hr_doc_job(job: JobRecord) -> None:
                 sys_prompt=sys_prompt,
                 branch_key=branch_key,
                 hr_type=hr_type,
-                position=position,
+                position=safe_position,
                 overall_grade=overall_grade,
-                key_duties=key_duties,
-                performance_notes=performance_notes,
+                key_duties=safe_key_duties,
+                performance_notes=safe_performance_notes,
                 pii_map=pii_map,
                 first_name=first_name,
                 last_name=last_name,
                 salutation=salutation,
+                privacy=privacy,
+                prefer_frontier=prefer_frontier,
             )
             append_log(job, f"Arbeitszeugnis in KI-Verwaltung erstellt: {result['docx_path']}")
 
@@ -1106,15 +1157,20 @@ async def run_personal_inbox_job(job: JobRecord) -> None:
         weekly_hours = str(triage_data.get("weekly_hours") or "40")
         pii_map, fn_clean, ln_clean, sal_clean = _build_pii_map(local_pii, branch_key, weekly_hours)
 
-        # Stage 2: Programmatic PII scrubbing BEFORE any Gemini call
+        # Stage 2: Deterministic name mining + comprehensive PII scrubbing BEFORE any Gemini call
+        mined_names = mine_names_from_raw_text(raw_text, filename)
+        extra_names = list({n for n in (*other_names, *mined_names) if n and len(n) >= 3})
+        safe_position = scrub_hr_value_for_cloud(position, local_pii=local_pii, extra_names=extra_names)
         raw_duties = [str(d).strip() for d in (triage_data.get("key_duties") or []) if str(d).strip()]
-        scrubbed_duties = [_scrub_names(d, all_names_to_scrub, "{{VOLLER_NAME}}") for d in raw_duties]
-        scrubbed_profile = _scrub_names(
+        scrubbed_duties = [
+            scrub_hr_value_for_cloud(d, local_pii=local_pii, extra_names=extra_names)
+            for d in raw_duties
+        ]
+        scrubbed_profile = scrub_hr_value_for_cloud(
             str(triage_data.get("goals_and_profile") or ""),
-            [deputy_name] if deputy_name else [],
-            "{{STELLVERTRETUNG}}",
+            local_pii=local_pii,
+            extra_names=extra_names,
         )
-        scrubbed_profile = _scrub_names(scrubbed_profile, all_names_to_scrub, "{{VOLLER_NAME}}")
 
         explicit_intent = (triage_data.get("explicit_intent") or "auto").lower().strip()
         if forced_mode and forced_mode != "auto":
@@ -1125,7 +1181,7 @@ async def run_personal_inbox_job(job: JobRecord) -> None:
             # Uploaded Stellenbeschreibung / general profile -> generate clean Stellenbeschreibung + Arbeitszeugnis + Arbeitsvertrag drafts
             targets = ["stellenbeschreibung", "arbeitszeugnis", "arbeitsvertrag"]
 
-        agent = get_agent("hr_personal")
+        agent, privacy, prefer_frontier = _resolve_agent_privacy("hr_personal")
         sys_prompt = agent.system_prompt if agent else "Du bist Apotheken-Personalexperte."
         overall_grade = int(triage_data.get("overall_grade") or 1)
         generated: dict[str, Any] = {}
@@ -1137,12 +1193,14 @@ async def run_personal_inbox_job(job: JobRecord) -> None:
                     router=router,
                     sys_prompt=sys_prompt,
                     branch_key=branch_key,
-                    position=position,
+                    position=safe_position,
                     key_duties=scrubbed_duties,
                     goals_and_profile=scrubbed_profile,
                     pii_map=pii_map,
                     first_name=fn_clean,
                     last_name=ln_clean,
+                    privacy=privacy,
+                    prefer_frontier=prefer_frontier,
                 )
             elif target in ("arbeitszeugnis", "zwischenzeugnis"):
                 generated[target] = await _generate_arbeitszeugnis_doc(
@@ -1151,7 +1209,7 @@ async def run_personal_inbox_job(job: JobRecord) -> None:
                     sys_prompt=sys_prompt,
                     branch_key=branch_key,
                     hr_type=target,
-                    position=position,
+                    position=safe_position,
                     overall_grade=overall_grade,
                     key_duties=scrubbed_duties,
                     performance_notes=scrubbed_profile,
@@ -1159,6 +1217,8 @@ async def run_personal_inbox_job(job: JobRecord) -> None:
                     first_name=fn_clean,
                     last_name=ln_clean,
                     salutation=sal_clean,
+                    privacy=privacy,
+                    prefer_frontier=prefer_frontier,
                 )
             elif target == "arbeitsvertrag":
                 generated["arbeitsvertrag"] = await _generate_arbeitsvertrag_doc(
@@ -1166,13 +1226,15 @@ async def run_personal_inbox_job(job: JobRecord) -> None:
                     router=router,
                     sys_prompt=sys_prompt,
                     branch_key=branch_key,
-                    position=position,
+                    position=safe_position,
                     fixed_term="unbefristet",
                     tariff_mode="Orientierung am Bundesrahmentarifvertrag ADEXA/ADA",
                     pii_map=pii_map,
                     first_name=fn_clean,
                     last_name=ln_clean,
                     extra_duties_notes="; ".join(scrubbed_duties[:6]),
+                    privacy=privacy,
+                    prefer_frontier=prefer_frontier,
                 )
 
         # Write processing summary report in _Verarbeitet
@@ -1226,12 +1288,16 @@ async def run_agent_chat(
     agent = get_agent(agent_id)
     if agent is None:
         raise KeyError(f"Unbekannter Agent: {agent_id}")
+    _, privacy, prefer_frontier = _resolve_agent_privacy(agent_id)
 
     roles = user_roles or ["Mitarbeiter"]
     hits = await brain_query_impl(question=message, user_roles=roles, top_k=5)
     context_block = "\n\n".join(
-        f"[Quelle: {h['nc_path']} | Score: {h['score']}]\n{h['excerpt']}" for h in hits
+        f"[Quelle: {h['nc_path']} | Score: {h['score']}]\n"
+        f"{redact_accidental_pii(h['excerpt']) if privacy == 'public_ok' else h['excerpt']}"
+        for h in hits
     )
+    safe_message = redact_accidental_pii(message) if privacy == "public_ok" else message
     gap_logged = False
     if not hits or max(h["score"] for h in hits) < 0.35:
         try:
@@ -1254,12 +1320,12 @@ async def run_agent_chat(
                     f"Benutzerrollen: {', '.join(roles)}\n\n"
                     f"RELEVANTE NEXTCLOUD-DOKUMENTE:\n"
                     f"{context_block or 'Keine passenden Einträge gefunden.'}\n\n"
-                    f"FRAGE:\n{message}"
+                    f"FRAGE:\n{safe_message}"
                 ),
             },
         ],
-        privacy=agent.privacy,
-        prefer_frontier=agent.prefer_frontier,
+        privacy=privacy,
+        prefer_frontier=prefer_frontier,
         temperature=0.25,
         max_tokens=2048,
     )
@@ -1434,7 +1500,7 @@ async def process_workspace_approvals(nc: NextcloudClient) -> None:
 
 async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
     """Poll KI-Workspace & KI-Verwaltung inboxes + workspace approvals every 20s."""
-    from apotheken_ai.orchestrator.jobs import create_job
+    from apotheken_ai.orchestrator.jobs import cleanup_and_scrub_jobs_on_disk, create_job
 
     inbox_routes = [
         ("KI-Workspace/00_KI-Inbox/Neue-Prozesse-und-Sprachnotizen", "scribe"),
@@ -1472,6 +1538,8 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
     except Exception as exc:
         logger.debug("Workspace mkcol_p approval dir: %s", exc)
 
+    last_cleanup = time.monotonic()
+
     while not stop_event.is_set():
         for folder, kind in inbox_routes:
             try:
@@ -1489,16 +1557,14 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
                         asyncio.create_task(run_scribe_job(job))
                     elif kind == "admin_doc":
                         text = await nc.extract_text(entry.rel_path, max_chars=8000)
-                        job = create_job(
-                            "admin_doc",
-                            {
-                                "doc_type": "mitarbeiter_aushang",
-                                "title_hint": PurePosixPath(entry.name).stem,
-                                "instructions": text,
-                            },
-                        )
+                        raw_payload = {
+                            "doc_type": "mitarbeiter_aushang",
+                            "title_hint": PurePosixPath(entry.name).stem,
+                            "instructions": text,
+                        }
+                        job = create_job("admin_doc", dict(raw_payload))
                         await nc.move_file(entry.rel_path, dst)
-                        asyncio.create_task(run_admin_doc_job(job))
+                        asyncio.create_task(run_admin_doc_job(job, raw_params=raw_payload))
                     elif kind == "presentation":
                         text = await nc.extract_text(entry.rel_path, max_chars=4000)
                         job = create_job(
@@ -1532,6 +1598,13 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
                 logger.debug("HR Inbox watcher check for %s: %s", folder, exc)
 
         await process_workspace_approvals(nc)
+
+        if time.monotonic() - last_cleanup >= 1800.0:
+            try:
+                cleanup_and_scrub_jobs_on_disk()
+            except Exception as exc:
+                logger.debug("Periodic job retention cleanup failed: %s", exc)
+            last_cleanup = time.monotonic()
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=20.0)

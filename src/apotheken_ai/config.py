@@ -39,10 +39,12 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "riesinger_brain"
 
-    # Orchestrator auth & paths
+    # Orchestrator auth, paths & job retention
     orchestrator_api_key: str = ""
     agents_dir: Path = Path("agents")
     data_dir: Path = Path("data")
+    job_retention_hours: int = 168
+    hr_job_retention_hours: int = 24
 
 
 @lru_cache(maxsize=1)

@@ -20,7 +20,12 @@ from apotheken_ai.mcp_servers.mcp_brain_rag import (
 )
 from apotheken_ai.mcp_servers.mcp_nextcloud import mcp as mcp_nextcloud
 from apotheken_ai.mcp_servers.mcp_presentations import mcp as mcp_presentations
-from apotheken_ai.orchestrator.jobs import create_job, list_jobs, load_job
+from apotheken_ai.orchestrator.jobs import (
+    cleanup_and_scrub_jobs_on_disk,
+    create_job,
+    list_jobs,
+    load_job,
+)
 from apotheken_ai.orchestrator.registry import AgentDefinition, list_agents, save_agent
 from apotheken_ai.orchestrator.workflows import (
     bootstrap_nextcloud_brain,
@@ -71,6 +76,11 @@ _mcp_apps = {
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    try:
+        cleanup_res = cleanup_and_scrub_jobs_on_disk()
+        logger.info("Startup job retention/scrubbing: %s", cleanup_res)
+    except Exception as exc:
+        logger.warning("Startup job cleanup failed: %s", exc)
     stop_event = asyncio.Event()
     watcher_task = asyncio.create_task(inbox_watcher_loop(stop_event))
     async with AsyncExitStack() as stack:
@@ -116,10 +126,11 @@ class AdminDocJobRequest(BaseModel):
     title_hint: str = ""
     instructions: str
     reference_nc_path: str = ""
+    privacy: str | None = None
 
 
 class HrDocJobRequest(BaseModel):
-    hr_type: str = "arbeitsvertrag"  # "arbeitsvertrag" | "arbeitszeugnis" | "zwischenzeugnis"
+    hr_type: str = "arbeitsvertrag"  # "arbeitsvertrag" | "arbeitszeugnis" | "zwischenzeugnis" | "stellenbeschreibung"
     branch: str = "wertingen"
     position: str = "PTA (Pharmazeutisch-technische/r Assistent/in)"
     weekly_hours: str = "40"
@@ -129,6 +140,7 @@ class HrDocJobRequest(BaseModel):
     key_duties: list[str] = Field(default_factory=list)
     performance_notes: str = ""
     local_pii: dict[str, str] = Field(default_factory=dict)
+    privacy: str | None = None
 
 
 class BootstrapRequest(BaseModel):
@@ -226,22 +238,25 @@ async def api_start_presentation_job(req: PresentationJobRequest) -> dict[str, A
 
 @app.post("/api/jobs/scribe", dependencies=[Depends(verify_api_key)])
 async def api_start_scribe_job(req: ScribeJobRequest) -> dict[str, Any]:
-    job = create_job("scribe", req.model_dump())
-    asyncio.create_task(run_scribe_job(job))
+    raw_payload = req.model_dump()
+    job = create_job("scribe", dict(raw_payload))
+    asyncio.create_task(run_scribe_job(job, raw_params=raw_payload))
     return {"job_id": job.job_id, "status": job.status}
 
 
 @app.post("/api/jobs/admin-doc", dependencies=[Depends(verify_api_key)])
 async def api_start_admin_doc_job(req: AdminDocJobRequest) -> dict[str, Any]:
-    job = create_job("admin_doc", req.model_dump())
-    asyncio.create_task(run_admin_doc_job(job))
+    raw_payload = req.model_dump()
+    job = create_job("admin_doc", dict(raw_payload))
+    asyncio.create_task(run_admin_doc_job(job, raw_params=raw_payload))
     return {"job_id": job.job_id, "status": job.status}
 
 
 @app.post("/api/jobs/hr-doc", dependencies=[Depends(verify_api_key)])
 async def api_start_hr_doc_job(req: HrDocJobRequest) -> dict[str, Any]:
-    job = create_job("hr_doc", req.model_dump())
-    asyncio.create_task(run_hr_doc_job(job))
+    raw_payload = req.model_dump()
+    job = create_job("hr_doc", dict(raw_payload))
+    asyncio.create_task(run_hr_doc_job(job, raw_params=raw_payload))
     return {"job_id": job.job_id, "status": job.status}
 
 
