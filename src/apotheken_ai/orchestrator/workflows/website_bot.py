@@ -59,6 +59,7 @@ STUB_BULLET_RE = re.compile(r"^[-*]\s*$", flags=re.MULTILINE)
 _WEBSITE_FILE_SNAPSHOTS: dict[str, tuple[int, str]] = {}
 _CACHED_RAG_CONTEXT: str = ""
 _LAST_RAG_SYNC_TS: float = 0.0
+_SYNC_LOCK = asyncio.Lock()
 
 
 def sanitize_wiki_markdown(raw_text: str) -> str:
@@ -189,120 +190,121 @@ async def sync_website_public_kb(
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     """Incrementally sync KI-Workspace/20_Website-Bot-Wissen and public rag-context.md into isolated Qdrant."""
-    global _CACHED_RAG_CONTEXT, _LAST_RAG_SYNC_TS
-    cfg = settings or get_settings()
-    nc = get_staff_nc()
-    qdrant = await ensure_website_collection(cfg)
-    collection_name = cfg.website_qdrant_collection
-    kb_prefix = cfg.website_kb_nc_path.strip().strip("/")
+    async with _SYNC_LOCK:
+        global _CACHED_RAG_CONTEXT, _LAST_RAG_SYNC_TS
+        cfg = settings or get_settings()
+        nc = get_staff_nc()
+        qdrant = await ensure_website_collection(cfg)
+        collection_name = cfg.website_qdrant_collection
+        kb_prefix = cfg.website_kb_nc_path.strip().strip("/")
 
-    indexed_files = 0
-    indexed_chunks = 0
-    pruned_files = 0
-    rag_sections_indexed = 0
-    skipped: list[str] = []
+        indexed_files = 0
+        indexed_chunks = 0
+        pruned_files = 0
+        rag_sections_indexed = 0
+        skipped: list[str] = []
 
-    try:
-        files = await nc.walk_files(kb_prefix, max_files=600)
-        present_paths: set[str] = set()
+        try:
+            files = await nc.walk_files(kb_prefix, max_files=600)
+            present_paths: set[str] = set()
 
-        for entry in files:
-            ext = PurePosixPath(entry.rel_path).suffix.lower()
-            if ext not in SUPPORTED_RAG_EXTS:
-                continue
-            present_paths.add(entry.rel_path)
-
-            snap = (int(entry.size or 0), str(entry.last_modified or ""))
-            if not force_reindex_all and _WEBSITE_FILE_SNAPSHOTS.get(entry.rel_path) == snap:
-                continue
-
-            try:
-                raw = await nc.download_bytes(entry.rel_path)
-                text = await asyncio.to_thread(extract_text_from_bytes, raw, ext)
-            except Exception as exc:
-                skipped.append(f"{entry.rel_path}: {exc}")
-                continue
-
-            if ext == ".md":
-                if not is_meaningful_wiki_markdown(text):
-                    await _delete_points_for_nc_path(qdrant, collection_name, entry.rel_path)
-                    _WEBSITE_FILE_SNAPSHOTS[entry.rel_path] = snap
+            for entry in files:
+                ext = PurePosixPath(entry.rel_path).suffix.lower()
+                if ext not in SUPPORTED_RAG_EXTS:
                     continue
-                fm = _parse_frontmatter(text)
-                domain = str(fm.get("category") or "wissen")
-                clean_text = sanitize_wiki_markdown(text)
-            else:
-                if len(text.strip()) < 40:
-                    await _delete_points_for_nc_path(qdrant, collection_name, entry.rel_path)
-                    _WEBSITE_FILE_SNAPSHOTS[entry.rel_path] = snap
-                    continue
-                domain = "fortbildung" if "fortbildung" in entry.rel_path.lower() else "wissen"
-                clean_text = text.strip()
+                present_paths.add(entry.rel_path)
 
-            try:
-                chunk_count = await _upsert_source_chunks(
-                    qdrant,
-                    collection_name,
-                    source_key=entry.rel_path,
-                    filename=entry.name,
-                    domain=domain,
-                    text=clean_text,
+                snap = (int(entry.size or 0), str(entry.last_modified or ""))
+                if not force_reindex_all and _WEBSITE_FILE_SNAPSHOTS.get(entry.rel_path) == snap:
+                    continue
+
+                try:
+                    raw = await nc.download_bytes(entry.rel_path)
+                    text = await asyncio.to_thread(extract_text_from_bytes, raw, ext)
+                except Exception as exc:
+                    skipped.append(f"{entry.rel_path}: {exc}")
+                    continue
+
+                if ext == ".md":
+                    if not is_meaningful_wiki_markdown(text):
+                        await _delete_points_for_nc_path(qdrant, collection_name, entry.rel_path)
+                        _WEBSITE_FILE_SNAPSHOTS[entry.rel_path] = snap
+                        continue
+                    fm = _parse_frontmatter(text)
+                    domain = str(fm.get("category") or "wissen")
+                    clean_text = sanitize_wiki_markdown(text)
+                else:
+                    if len(text.strip()) < 40:
+                        await _delete_points_for_nc_path(qdrant, collection_name, entry.rel_path)
+                        _WEBSITE_FILE_SNAPSHOTS[entry.rel_path] = snap
+                        continue
+                    domain = "fortbildung" if "fortbildung" in entry.rel_path.lower() else "wissen"
+                    clean_text = text.strip()
+
+                try:
+                    chunk_count = await _upsert_source_chunks(
+                        qdrant,
+                        collection_name,
+                        source_key=entry.rel_path,
+                        filename=entry.name,
+                        domain=domain,
+                        text=clean_text,
+                    )
+                    _WEBSITE_FILE_SNAPSHOTS[entry.rel_path] = snap
+                    if chunk_count > 0:
+                        indexed_files += 1
+                        indexed_chunks += chunk_count
+                except Exception as exc:
+                    skipped.append(f"{entry.rel_path}: embed error: {exc}")
+
+            if len(files) < 600:
+                pruned_files = await _prune_stale_paths_in_qdrant(
+                    qdrant, collection_name, kb_prefix, present_paths
                 )
-                _WEBSITE_FILE_SNAPSHOTS[entry.rel_path] = snap
-                if chunk_count > 0:
-                    indexed_files += 1
-                    indexed_chunks += chunk_count
-            except Exception as exc:
-                skipped.append(f"{entry.rel_path}: embed error: {exc}")
+                for tracked in list(_WEBSITE_FILE_SNAPSHOTS):
+                    if tracked not in present_paths:
+                        _WEBSITE_FILE_SNAPSHOTS.pop(tracked, None)
 
-        if len(files) < 600:
-            pruned_files = await _prune_stale_paths_in_qdrant(
-                qdrant, collection_name, kb_prefix, present_paths
-            )
-            for tracked in list(_WEBSITE_FILE_SNAPSHOTS):
-                if tracked not in present_paths:
-                    _WEBSITE_FILE_SNAPSHOTS.pop(tracked, None)
-
-        now_mono = asyncio.get_running_loop().time()
-        if cfg.website_rag_context_url and (force_rag_refresh or (now_mono - _LAST_RAG_SYNC_TS) >= 1800.0):
-            try:
-                async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                    resp = await client.get(cfg.website_rag_context_url)
-                    if resp.status_code == 200 and len(resp.text) > 100:
-                        _CACHED_RAG_CONTEXT = resp.text
-                        _LAST_RAG_SYNC_TS = now_mono
-                        sections = _split_rag_sections(resp.text)
-                        section_keys: set[str] = set()
-                        for idx, (sec_title, sec_body) in enumerate(sections):
-                            slug = re.sub(r"[^a-z0-9]+", "-", sec_title.lower()).strip("-") or f"sec-{idx}"
-                            skey = f"website://rag-context.md#{slug}"
-                            section_keys.add(skey)
-                            cnt = await _upsert_source_chunks(
-                                qdrant,
-                                collection_name,
-                                source_key=skey,
-                                filename=sec_title,
-                                domain="website",
-                                text=sec_body,
+            now_mono = asyncio.get_running_loop().time()
+            if cfg.website_rag_context_url and (force_rag_refresh or (now_mono - _LAST_RAG_SYNC_TS) >= 1800.0):
+                try:
+                    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                        resp = await client.get(cfg.website_rag_context_url)
+                        if resp.status_code == 200 and len(resp.text) > 100:
+                            _CACHED_RAG_CONTEXT = resp.text
+                            _LAST_RAG_SYNC_TS = now_mono
+                            sections = _split_rag_sections(resp.text)
+                            section_keys: set[str] = set()
+                            for idx, (sec_title, sec_body) in enumerate(sections):
+                                slug = re.sub(r"[^a-z0-9]+", "-", sec_title.lower()).strip("-") or f"sec-{idx}"
+                                skey = f"website://rag-context.md#{slug}"
+                                section_keys.add(skey)
+                                cnt = await _upsert_source_chunks(
+                                    qdrant,
+                                    collection_name,
+                                    source_key=skey,
+                                    filename=sec_title,
+                                    domain="website",
+                                    text=sec_body,
+                                )
+                                rag_sections_indexed += 1 if cnt else 0
+                            await _prune_stale_paths_in_qdrant(
+                                qdrant, collection_name, "website://", section_keys
                             )
-                            rag_sections_indexed += 1 if cnt else 0
-                        await _prune_stale_paths_in_qdrant(
-                            qdrant, collection_name, "website://", section_keys
-                        )
-            except Exception as exc:
-                skipped.append(f"website_rag: {exc}")
+                except Exception as exc:
+                    skipped.append(f"website_rag: {exc}")
 
-        return {
-            "collection": collection_name,
-            "nc_path": kb_prefix,
-            "indexed_files": indexed_files,
-            "indexed_chunks": indexed_chunks,
-            "pruned_files": pruned_files,
-            "rag_sections_indexed": rag_sections_indexed,
-            "skipped": skipped[:10],
-        }
-    finally:
-        await qdrant.close()
+            return {
+                "collection": collection_name,
+                "nc_path": kb_prefix,
+                "indexed_files": indexed_files,
+                "indexed_chunks": indexed_chunks,
+                "pruned_files": pruned_files,
+                "rag_sections_indexed": rag_sections_indexed,
+                "skipped": skipped[:10],
+            }
+        finally:
+            await qdrant.close()
 
 
 async def query_website_public_kb(
