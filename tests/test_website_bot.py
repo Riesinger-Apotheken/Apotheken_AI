@@ -12,12 +12,14 @@ from apotheken_ai.clients.research import ResearchSource
 from apotheken_ai.config import Settings
 from apotheken_ai.orchestrator.workflows.website_bot import (
     BERLIN_TZ,
+    _strip_raw_tool_calls,
     compute_delivery_guidance,
     is_meaningful_wiki_markdown,
     run_website_pharmacist_chat,
     sanitize_wiki_markdown,
     search_medication_stock,
     search_pubmed_sanitized,
+    stream_website_pharmacist_chat,
 )
 from apotheken_ai.server import app
 
@@ -164,11 +166,65 @@ async def test_website_public_token_is_strictly_isolated(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
+async def test_search_medication_stock_parses_detail_page_and_sofort_verfuegbar() -> None:
+    detail_html = """
+    <html>
+      <head>
+        <title>ELACVITAL Melatonin Spray 30 ml - Medi Now</title>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org/","@type":"Product","productID":"20596791","name":"ELACVITAL Melatonin Spray","offers":{"@type":"Offer","price":"7.99"}}
+        </script>
+      </head>
+      <body>
+        <h1>ELACVITAL Melatonin Spray</h1>
+        <span class="font-bold">sofort verfügbar</span>
+      </body>
+    </html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=detail_html)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await search_medication_stock("ELAC Melatonin Spray", location_slug="buttenwiesen", http_client=client)
+
+    assert len(res["products"]) == 1
+    prod = res["products"][0]
+    assert prod["name"] == "ELACVITAL Melatonin Spray"
+    assert prod["pzn"] == "20596791"
+    assert prod["price"] == "7,99 €"
+    assert prod["size"] == "30 ml"
+    assert prod["in_stock"] is True
+    assert prod["availability"] == "Auf Lager"
+    assert prod["shop_url"] == "https://www.medi-now.de/apotheke-buttenwiesen/20596791"
+
+
+def test_strip_raw_tool_calls_removes_xml_fragments() -> None:
+    leaked = "Hier eine Übersicht.<tool_call><function=search_public_knowledge></function></tool_call>"
+    assert _strip_raw_tool_calls(leaked) == "Hier eine Übersicht."
+    unclosed = "Vorabtext <tool_call><function=foo>"
+    assert _strip_raw_tool_calls(unclosed) == "Vorabtext"
+
+
+@pytest.mark.anyio
 async def test_run_website_pharmacist_chat_tool_loop_enforces_local_only(tmp_path: Path) -> None:
     cfg = Settings(
         agents_dir=Path(__file__).resolve().parent.parent / "agents",
         data_dir=tmp_path,
     )
+
+    async def fake_stream(**kwargs):
+        assert kwargs["privacy"] == "local_only"
+        yield {"type": "thinking", "delta": "Prüfe Schlaf Gut und Rückfrage."}
+        yield {"type": "token", "delta": "Hierzu empfehle ich Ihnen unsere Eigenmarke "}
+        yield {"type": "token", "delta": "sowie eine kurze Rücksprache mit unserem Team."}
+        yield {
+            "type": "done",
+            "text": "Hierzu empfehle ich Ihnen unsere Eigenmarke sowie eine kurze Rücksprache mit unserem Team.",
+            "thinking": "Prüfe Schlaf Gut und Rückfrage.",
+            "model": "Qwen3.8-27B",
+        }
+
     fake_router = MagicMock()
     fake_router.chat_with_tools = AsyncMock(
         side_effect=[
@@ -189,12 +245,13 @@ async def test_run_website_pharmacist_chat_tool_loop_enforces_local_only(tmp_pat
                 ],
             },
             {
-                "text": "Hierzu empfehle ich Ihnen unsere Eigenmarke sowie eine kurze Rücksprache mit unserem Team.",
+                "text": "",
                 "model": "Qwen3.8-27B",
                 "tool_calls": [],
             },
         ]
     )
+    fake_router.stream_lemonade_chat = fake_stream
 
     with (
         patch("apotheken_ai.orchestrator.registry.get_settings", return_value=cfg),
@@ -214,14 +271,66 @@ async def test_run_website_pharmacist_chat_tool_loop_enforces_local_only(tmp_pat
             ),
         ),
     ):
-        res = await run_website_pharmacist_chat(
-            "Hilft Schlaf Gut auch mit meinen Medikamenten?",
-            location_slug="wertingen",
-            settings=cfg,
-        )
+        events = [
+            ev
+            async for ev in stream_website_pharmacist_chat(
+                "Hilft Schlaf Gut auch mit meinen Medikamenten?",
+                location_slug="wertingen",
+                settings=cfg,
+            )
+        ]
 
+    types = [e["type"] for e in events]
+    assert "status" in types
+    assert "thinking" in types
+    assert "token" in types
+    assert types[-1] == "done"
+    res = events[-1]
     assert "Eigenmarke" in res["reply"]
+    assert "Prüfe Schlaf Gut" in res["thinking"]
     assert res["handoff"] is not None
     assert res["handoff"]["recommended"] is True
     assert res["sources"][0]["title"] == "Eigenmarken-Wiki: Riesinger Schlaf Gut"
     assert fake_router.chat_with_tools.call_args_list[0].kwargs["privacy"] == "local_only"
+
+
+@pytest.mark.anyio
+async def test_website_public_stream_endpoint_allows_public_token(tmp_path: Path) -> None:
+    cfg = Settings(
+        orchestrator_api_key="admin-secret",
+        orchestrator_website_api_key="website-public-secret",
+        data_dir=tmp_path,
+        agents_dir=Path(__file__).resolve().parent.parent / "agents",
+    )
+
+    async def fake_stream(*args, **kwargs):
+        yield {"type": "status", "label": "Analysiere Ihre Frage…"}
+        yield {"type": "thinking", "delta": "Kurzer Gedanke"}
+        yield {"type": "token", "delta": "Antworttext"}
+        yield {
+            "type": "done",
+            "reply": "Antworttext",
+            "thinking": "Kurzer Gedanke",
+            "products": [],
+            "sources": [],
+            "handoff": None,
+            "branch_slug": "wertingen",
+            "branch_title": "Martinus-Apotheke Wertingen",
+            "model": "Qwen3.8-27B",
+        }
+
+    transport = httpx.ASGITransport(app=app)
+    with (
+        patch("apotheken_ai.server.get_settings", return_value=cfg),
+        patch("apotheken_ai.server.stream_website_pharmacist_chat", side_effect=fake_stream),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8088") as client:
+            resp = await client.post(
+                "/api/public/website-chat/stream",
+                headers={"Authorization": "Bearer website-public-secret"},
+                json={"message": "Was hilft beim Einschlafen?", "location_slug": "wertingen"},
+            )
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("content-type", "")
+            assert '"type": "thinking"' in resp.text
+            assert '"type": "done"' in resp.text

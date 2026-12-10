@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
@@ -40,6 +41,7 @@ from apotheken_ai.orchestrator.workflows import (
     run_presentation_job,
     run_scribe_job,
     run_website_pharmacist_chat,
+    stream_website_pharmacist_chat,
     sync_website_public_kb,
 )
 
@@ -120,7 +122,7 @@ class BearerAuthMiddleware:
         token = auth.removeprefix("Bearer ").strip()
         website_key = (settings.orchestrator_website_api_key or "").strip()
         if website_key and hmac.compare_digest(token, website_key):
-            if path != "/api/public/website-chat" or method != "POST":
+            if path not in ("/api/public/website-chat", "/api/public/website-chat/stream") or method != "POST":
                 resp = JSONResponse(
                     {"detail": "Website public token is restricted to POST /api/public/website-chat"},
                     status_code=403,
@@ -404,6 +406,28 @@ async def api_public_website_chat(req: WebsiteChatRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail="Website chat error") from exc
 
 
+@fastapi_app.post("/api/public/website-chat/stream")
+async def api_public_website_chat_stream(req: WebsiteChatRequest) -> StreamingResponse:
+    async def event_generator():
+        try:
+            async for event in stream_website_pharmacist_chat(
+                req.message,
+                history=[t.model_dump() for t in req.history],
+                location_slug=req.location_slug,
+            ):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            logger.exception("Public website chat stream failed: %s", exc)
+            err_event = {"type": "error", "detail": "Website chat stream error"}
+            yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @fastapi_app.post("/api/public/website-kb/sync")
 async def api_public_website_kb_sync(
     request: Request,
@@ -453,6 +477,28 @@ async def api_public_website_chat(req: WebsiteChatRequest) -> dict[str, Any]:
     except Exception as exc:
         logger.exception("Public website chat failed: %s", exc)
         raise HTTPException(status_code=500, detail="Website chat error") from exc
+
+
+@fastapi_app.post("/api/public/website-chat/stream")
+async def api_public_website_chat_stream(req: WebsiteChatRequest) -> StreamingResponse:
+    async def event_generator():
+        try:
+            async for event in stream_website_pharmacist_chat(
+                req.message,
+                history=[t.model_dump() for t in req.history],
+                location_slug=req.location_slug,
+            ):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            logger.exception("Public website chat stream failed: %s", exc)
+            err_event = {"type": "error", "detail": "Website chat stream error"}
+            yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @fastapi_app.post("/api/public/website-kb/sync")

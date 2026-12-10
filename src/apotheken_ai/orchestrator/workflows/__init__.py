@@ -21,6 +21,7 @@ from apotheken_ai.orchestrator.workflows.watcher import (
 )
 from apotheken_ai.orchestrator.workflows.website_bot import (
     run_website_pharmacist_chat,
+    stream_website_pharmacist_chat,
     sync_website_public_kb,
 )
 
@@ -44,5 +45,6 @@ __all__ = [
     "run_scribe_job",
     "run_watcher_tick",
     "run_website_pharmacist_chat",
+    "stream_website_pharmacist_chat",
     "sync_website_public_kb",
 ]

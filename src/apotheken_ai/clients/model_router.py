@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -350,6 +351,104 @@ class ModelRouter:
             provider_label="lemonade",
             tools=tools or None,
         )
+
+    async def stream_lemonade_chat(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        privacy: str = "local_only",
+        fast: bool = False,
+        temperature: float = 0.25,
+        max_tokens: int = 1600,
+        enable_thinking: bool = True,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream thinking and answer tokens strictly from local Lemonade Server."""
+        if privacy != "local_only":
+            raise PermissionError(f"stream_lemonade_chat requires privacy='local_only', got {privacy!r}")
+        _, model = self.resolve_route(privacy="local_only", fast=fast)
+        thinking_parts: list[str] = []
+        content_parts: list[str] = []
+        in_think_tag = False
+        tag_buf = ""
+
+        async with self._local_sem:
+            stream = await self.lemonade_client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+                extra_body={"chat_template_kwargs": {"enable_thinking": enable_thinking}},
+            )
+            async for chunk in stream:
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = choices[0].delta
+                extra = getattr(delta, "model_extra", None) or {}
+                rc = (
+                    getattr(delta, "reasoning_content", None)
+                    or getattr(delta, "reasoning", None)
+                    or extra.get("reasoning_content")
+                    or extra.get("reasoning")
+                    or ""
+                )
+                if rc:
+                    thinking_parts.append(rc)
+                    yield {"type": "thinking", "delta": rc}
+
+                ct = getattr(delta, "content", None) or ""
+                if not ct:
+                    continue
+
+                # Handle inline <think>...</think> tags if a model emits them inside content
+                tag_buf += ct
+                while tag_buf:
+                    if in_think_tag:
+                        end_idx = tag_buf.find("</think>")
+                        if end_idx != -1:
+                            t_piece = tag_buf[:end_idx]
+                            if t_piece:
+                                thinking_parts.append(t_piece)
+                                yield {"type": "thinking", "delta": t_piece}
+                            tag_buf = tag_buf[end_idx + 8 :]
+                            in_think_tag = False
+                        elif tag_buf.endswith(("<", "</", "</t", "</th", "</thi", "</thin", "</think")):
+                            break
+                        else:
+                            thinking_parts.append(tag_buf)
+                            yield {"type": "thinking", "delta": tag_buf}
+                            tag_buf = ""
+                    else:
+                        start_idx = tag_buf.find("<think>")
+                        if start_idx != -1:
+                            c_piece = tag_buf[:start_idx]
+                            if c_piece:
+                                content_parts.append(c_piece)
+                                yield {"type": "token", "delta": c_piece}
+                            tag_buf = tag_buf[start_idx + 7 :]
+                            in_think_tag = True
+                        elif tag_buf.endswith(("<", "<t", "<th", "<thi", "<thin", "<think")):
+                            break
+                        else:
+                            content_parts.append(tag_buf)
+                            yield {"type": "token", "delta": tag_buf}
+                            tag_buf = ""
+
+        if tag_buf:
+            if in_think_tag:
+                thinking_parts.append(tag_buf)
+                yield {"type": "thinking", "delta": tag_buf}
+            else:
+                content_parts.append(tag_buf)
+                yield {"type": "token", "delta": tag_buf}
+
+        yield {
+            "type": "done",
+            "text": "".join(content_parts).strip(),
+            "thinking": "".join(thinking_parts).strip(),
+            "model": model,
+        }
 
     async def gemini_grounded_research(self, query: str, privacy: str = "local_only") -> dict[str, Any]:
         """Try native Gemini Google Search Grounding; blocked unless privacy=='public_ok'."""

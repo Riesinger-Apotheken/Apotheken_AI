@@ -7,6 +7,7 @@ import logging
 import re
 import urllib.parse
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import PurePosixPath
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -60,6 +61,18 @@ _WEBSITE_FILE_SNAPSHOTS: dict[str, tuple[int, str]] = {}
 _CACHED_RAG_CONTEXT: str = ""
 _LAST_RAG_SYNC_TS: float = 0.0
 _SYNC_LOCK = asyncio.Lock()
+
+RAW_TOOL_CALL_RE = re.compile(
+    r"(?:<think>.*?</think>|<tool_call>.*?</tool_call>|<tool_call>.*$|<function=[^>]*>.*?</function>)",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_raw_tool_calls(text: str) -> str:
+    """Strip any leaked <think>, <tool_call>, or <function=...> XML fragments from text."""
+    cleaned = RAW_TOOL_CALL_RE.sub("", text or "")
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def sanitize_wiki_markdown(raw_text: str) -> str:
@@ -334,6 +347,19 @@ async def query_website_public_kb(
             with_payload=True,
         )
         hits = res.points or []
+        if category and len(hits) < 2:
+            unfiltered = await qdrant.query_points(
+                collection_name=cfg.website_qdrant_collection,
+                query=qvec,
+                query_filter=None,
+                limit=max(12, top_k * 3),
+                with_payload=True,
+            )
+            seen_ids = {h.id for h in hits}
+            for pt in unfiltered.points or []:
+                if pt.id not in seen_ids:
+                    hits.append(pt)
+                    seen_ids.add(pt.id)
         if not hits:
             return []
 
@@ -357,6 +383,10 @@ async def query_website_public_kb(
                         "excerpt": str(p.get("text", "")),
                     }
                 )
+        if len(out) > 1 and float(out[0].get("score", 0.0)) >= 0.50:
+            filtered = [item for item in out if float(item.get("score", 0.0)) >= 0.25]
+            if filtered:
+                out = filtered
         return out
     finally:
         await qdrant.close()
@@ -461,6 +491,114 @@ async def get_delivery_and_branch_info(
     return info
 
 
+def _normalize_medi_now_price(raw_price: str) -> str:
+    clean = re.sub(r"\s+", " ", (raw_price or "").replace("\xa0", " ")).strip()
+    if not clean:
+        return ""
+    m = re.search(r"(\d+(?:[.,]\d{1,2})?)", clean)
+    if m:
+        num = m.group(1).replace(".", ",")
+        if "," not in num:
+            num = f"{num},00"
+        return f"{num} €"
+    return clean.split("€")[0].strip() + " €" if "€" in clean else clean
+
+
+def _parse_medi_now_detail_page(
+    soup: BeautifulSoup,
+    final_url: str,
+    branch_slug: str,
+    fallback_url: str,
+) -> list[dict[str, Any]]:
+    """Parse a Medi-Now single-product detail page after a 302 exact-match redirect."""
+    title = ""
+    pzn = ""
+    price = ""
+    shop_url = final_url or fallback_url
+
+    for sc in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(sc.get_text(strip=True) or "{}")
+        except Exception:
+            continue
+        candidates = data if isinstance(data, list) else [data]
+        for obj in candidates:
+            if not isinstance(obj, dict) or obj.get("@type") != "Product":
+                continue
+            title = str(obj.get("name") or "").strip()
+            pzn = str(obj.get("productID") or obj.get("sku") or "").strip()
+            offers = obj.get("offers")
+            if isinstance(offers, list) and offers:
+                offers = offers[0]
+            if isinstance(offers, dict) and offers.get("price") is not None:
+                price = _normalize_medi_now_price(str(offers["price"]))
+            if obj.get("url"):
+                shop_url = str(obj["url"])
+            break
+        if title:
+            break
+
+    if not title:
+        h1 = soup.select_one("h1")
+        title = re.sub(r"\s+", " ", h1.get_text(" ", strip=True)) if h1 else ""
+    if not title:
+        return []
+
+    if not pzn:
+        m_pzn = re.search(r"/(\d{7,8})(?:[/?#]|$)", shop_url)
+        if m_pzn:
+            pzn = m_pzn.group(1)
+
+    if not price:
+        price_el = soup.select_one(".hl-2.text-primary, .text-primary")
+        if price_el:
+            price = _normalize_medi_now_price(price_el.get_text(" ", strip=True))
+
+    avail_raw = ""
+    for span in soup.select("span.font-bold"):
+        txt = re.sub(r"\s+", " ", span.get_text(" ", strip=True))
+        if any(k in txt.lower() for k in ("verfügbar", "lieferbar", "bestellbar")):
+            avail_raw = txt
+            break
+    low_avail = avail_raw.lower()
+    in_stock = "sofort lieferbar" in low_avail or "sofort verfügbar" in low_avail
+    availability = (
+        "Auf Lager"
+        if in_stock
+        else ("Bestellbar" if "bestellbar" in low_avail else avail_raw or "Auf Anfrage")
+    )
+
+    size = ""
+    title_text = soup.title.get_text(" ", strip=True) if soup.title else ""
+    m_size = re.search(r"\b(\d+(?:[.,]\d+)?\s*(?:Stück|St|ml|g|Kapseln|Tabletten|Gummies|Sprühstöße))\b", title_text, re.I)
+    if m_size:
+        size = m_size.group(1)
+    else:
+        for td in soup.select("td"):
+            td_txt = td.get_text(" ", strip=True)
+            if re.fullmatch(r"\d+(?:[.,]\d+)?\s*(?:Stück|St|ml|g|Kapseln|Tabletten|Gummies)", td_txt, re.I):
+                size = td_txt
+                break
+
+    base_url = SHOP_URLS.get(branch_slug, SHOP_URLS["wertingen"])
+    if pzn and not shop_url.endswith(pzn):
+        shop_url = f"{base_url}/{pzn}"
+
+    return [
+        {
+            "name": title,
+            "pzn": pzn,
+            "price": price,
+            "size": size,
+            "availability": availability,
+            "in_stock": in_stock,
+            "branch_slug": branch_slug,
+            "branch_title": BRANCH_TITLES.get(branch_slug, branch_slug.capitalize()),
+            "shop_url": shop_url,
+        }
+    ]
+
+
 async def _fetch_medi_now_branch(
     client: httpx.AsyncClient,
     query: str,
@@ -480,9 +618,13 @@ async def _fetch_medi_now_branch(
         return []
 
     soup = BeautifulSoup(resp.text, "html.parser")
+    articles = soup.select("article")
+    if not articles:
+        return _parse_medi_now_detail_page(soup, str(resp.url), branch_slug, url)
+
     products: list[dict[str, Any]] = []
     seen_pzns: set[str] = set()
-    for art in soup.select("article"):
+    for art in articles:
         title_el = art.select_one(".product-box__title")
         title = title_el.get_text(strip=True) if title_el else ""
         if not title:
@@ -502,12 +644,17 @@ async def _fetch_medi_now_branch(
 
         price_el = art.select_one(".product-box__price")
         raw_price = price_el.get_text(strip=True) if price_el else ""
-        price = raw_price.split("€")[0].strip() + " €" if "€" in raw_price else raw_price
+        price = _normalize_medi_now_price(raw_price)
 
         avail_el = art.select_one(".font-bold")
-        avail_raw = avail_el.get_text(strip=True) if avail_el else ""
-        in_stock = "sofort lieferbar" in avail_raw.lower()
-        availability = "Auf Lager" if in_stock else ("Bestellbar" if "bestellbar" in avail_raw.lower() else avail_raw or "Auf Anfrage")
+        avail_raw = re.sub(r"\s+", " ", avail_el.get_text(" ", strip=True)) if avail_el else ""
+        low_avail = avail_raw.lower()
+        in_stock = "sofort lieferbar" in low_avail or "sofort verfügbar" in low_avail
+        availability = (
+            "Auf Lager"
+            if in_stock
+            else ("Bestellbar" if "bestellbar" in low_avail else avail_raw or "Auf Anfrage")
+        )
         shop_url = f"{base_url}/{pzn}" if pzn else url
 
         products.append(
@@ -547,10 +694,15 @@ async def search_medication_stock(
         primary = await _fetch_medi_now_branch(client, clean_query, slug)
         other_hits: list[dict[str, Any]] = []
         if check_other_branches and not any(p.get("in_stock") for p in primary):
-            siblings = [s for s in ("wertingen", "buttenwiesen", "dillingen", "gundelfingen", "meitingen") if s != slug]
-            for sib in siblings[:2]:
-                sib_items = await _fetch_medi_now_branch(client, clean_query, sib)
-                other_hits.extend([p for p in sib_items if p.get("in_stock")][:2])
+            siblings = [s for s in ("wertingen", "buttenwiesen", "dillingen", "gundelfingen", "meitingen") if s != slug][:2]
+            sib_results = await asyncio.gather(
+                *(_fetch_medi_now_branch(client, clean_query, sib) for sib in siblings),
+                return_exceptions=True,
+            )
+            for sib_res in sib_results:
+                if isinstance(sib_res, Exception) or not sib_res:
+                    continue
+                other_hits.extend([p for p in sib_res if p.get("in_stock")][:2])
                 if len(other_hits) >= 2:
                     break
 
@@ -602,10 +754,6 @@ _WEBSITE_BOT_TOOLS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "question": {"type": "string", "description": "Konkrete Suchfrage auf Deutsch"},
-                    "category": {
-                        "type": "string",
-                        "description": "Optional: wissen, fortbildung oder website",
-                    },
                 },
                 "required": ["question"],
             },
@@ -686,14 +834,34 @@ _WEBSITE_BOT_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-async def run_website_pharmacist_chat(
+def _tool_status_label(fn_name: str, args: dict[str, Any], branch_title: str) -> str:
+    if fn_name == "search_public_knowledge":
+        q = str(args.get("question") or "").strip()
+        short_q = (q[:42] + "…") if len(q) > 45 else q
+        return f"Durchsuche Eigenmarken- & Pharma-Wiki nach „{short_q}“" if short_q else "Durchsuche Eigenmarken- & Pharma-Wiki…"
+    if fn_name == "search_medication_stock":
+        q = str(args.get("query") or "").strip()
+        short_q = (q[:35] + "…") if len(q) > 38 else q
+        return f"Prüfe Live-Verfügbarkeit für „{short_q}“ ({branch_title})" if short_q else f"Prüfe Live-Verfügbarkeit ({branch_title})"
+    if fn_name == "get_delivery_and_branch_info":
+        return f"Prüfe Großhandels-Lieferzeiten & Öffnungszeiten ({branch_title})"
+    if fn_name == "search_pubmed":
+        q = str(args.get("query") or "").strip()
+        short_q = (q[:38] + "…") if len(q) > 41 else q
+        return f"Recherchiere Studien auf PubMed zu „{short_q}“" if short_q else "Recherchiere Fachstudien auf PubMed…"
+    if fn_name == "offer_staff_handoff":
+        return f"Bereite Übergabe-Formular für {branch_title} vor"
+    return f"Führe Tool {fn_name} aus"
+
+
+async def stream_website_pharmacist_chat(
     message: str,
     *,
     history: list[dict[str, str]] | None = None,
     location_slug: str = "wertingen",
     settings: Settings | None = None,
-) -> dict[str, Any]:
-    """Run the privacy-locked local_only Online-Apotheker chat loop with curated tools."""
+) -> AsyncIterator[dict[str, Any]]:
+    """Run privacy-locked local_only Online-Apotheker chat, yielding status/thinking/token/done events."""
     cfg = settings or get_settings()
     agent = get_agent("website_pharmacist")
     if agent is None:
@@ -724,30 +892,103 @@ async def run_website_pharmacist_chat(
         {"role": "user", "content": user_msg},
     ]
 
+    yield {"type": "status", "label": "Analysiere Ihre Frage…"}
+
     collected_products: list[dict[str, Any]] = []
     seen_product_keys: set[tuple[str, str]] = set()
     collected_sources: list[dict[str, str]] = []
     seen_source_keys: set[tuple[str, str]] = set()
     handoff_payload: dict[str, Any] | None = None
     last_reply: dict[str, Any] = {}
+    tools_were_called = False
+    raw_tool_leak = False
 
-    for _ in range(4):
+    async def _exec_tool(fn_name: str, args: dict[str, Any]) -> Any:
+        nonlocal handoff_payload
+        if fn_name == "search_public_knowledge":
+            hits = await query_website_public_kb(
+                question=str(args.get("question") or user_msg),
+                category=str(args.get("category") or ""),
+                top_k=4,
+                settings=cfg,
+            )
+            for h in hits:
+                key = (str(h.get("source_label", "")), "")
+                if key[0] and key not in seen_source_keys:
+                    seen_source_keys.add(key)
+                    collected_sources.append(
+                        {
+                            "title": str(h["source_label"]),
+                            "url": "",
+                            "source_type": str(h.get("source_type", "knowledge_base")),
+                        }
+                    )
+            return hits
+        if fn_name == "search_medication_stock":
+            stock = await search_medication_stock(
+                query=str(args.get("query") or ""),
+                location_slug=slug,
+                check_other_branches=bool(args.get("check_other_branches", True)),
+            )
+            for p in (stock.get("products") or []) + (stock.get("other_branch_hits") or []):
+                pkey = (str(p.get("name", "")), str(p.get("pzn", "")))
+                if pkey not in seen_product_keys:
+                    seen_product_keys.add(pkey)
+                    collected_products.append(p)
+            return stock
+        if fn_name == "get_delivery_and_branch_info":
+            return await get_delivery_and_branch_info(
+                location_slug=slug,
+                topic=str(args.get("topic") or "all"),
+                settings=cfg,
+            )
+        if fn_name == "search_pubmed":
+            pm_hits = await search_pubmed_sanitized(str(args.get("query") or ""))
+            for pm in pm_hits:
+                key = (pm["title"], pm["url"])
+                if key not in seen_source_keys:
+                    seen_source_keys.add(key)
+                    collected_sources.append(
+                        {
+                            "title": pm["title"],
+                            "url": pm["url"],
+                            "source_type": "pubmed",
+                        }
+                    )
+            return pm_hits
+        if fn_name == "offer_staff_handoff":
+            handoff_payload = {
+                "recommended": True,
+                "reason": str(args.get("reason") or "Persönliche Rücksprache mit unserem Apothekenteam"),
+                "suggested_question": str(args.get("suggested_question") or user_msg),
+                "branch_slug": slug,
+                "branch_title": branch_title,
+            }
+            return {"status": "handoff_form_enabled", "branch_title": branch_title}
+        return {"error": f"Unbekanntes Tool: {fn_name}"}
+
+    for _round_idx in range(2):
         last_reply = await router.chat_with_tools(
             messages=convo,
             tools=_WEBSITE_BOT_TOOLS,
             privacy="local_only",
             prefer_frontier=False,
-            temperature=0.25,
-            max_tokens=1600,
+            temperature=0.2,
+            max_tokens=512,
             enable_thinking=False,
         )
+        raw_round_text = (last_reply.get("raw_text") or last_reply.get("text") or "").strip()
+        if "<tool_call" in raw_round_text.lower() or "<function=" in raw_round_text.lower():
+            raw_tool_leak = True
+
         tool_calls = last_reply.get("tool_calls") or []
         if not tool_calls:
             break
 
+        tools_were_called = True
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
-            "content": last_reply.get("text") or "",
+            "content": _strip_raw_tool_calls(last_reply.get("text") or ""),
             "tool_calls": [
                 {
                     "id": tc["id"],
@@ -759,95 +1000,96 @@ async def run_website_pharmacist_chat(
         }
         convo.append(assistant_msg)
 
+        parsed_calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        stock_count = 0
         for tc in tool_calls:
-            fn_name = tc["name"]
             try:
                 args = json.loads(tc["arguments"]) if isinstance(tc["arguments"], str) else {}
             except Exception:
                 args = {}
+            if tc["name"] == "search_medication_stock":
+                stock_count += 1
+                if stock_count > 3:
+                    continue
+            parsed_calls.append((tc, args))
+            yield {"type": "status", "label": _tool_status_label(tc["name"], args, branch_title)}
 
-            tool_out: Any = {}
-            if fn_name == "search_public_knowledge":
-                hits = await query_website_public_kb(
-                    question=str(args.get("question") or user_msg),
-                    category=str(args.get("category") or ""),
-                    top_k=4,
-                    settings=cfg,
-                )
-                tool_out = hits
-                for h in hits:
-                    key = (str(h.get("source_label", "")), "")
-                    if key[0] and key not in seen_source_keys:
-                        seen_source_keys.add(key)
-                        collected_sources.append(
-                            {
-                                "title": str(h["source_label"]),
-                                "url": "",
-                                "source_type": str(h.get("source_type", "knowledge_base")),
-                            }
-                        )
-            elif fn_name == "search_medication_stock":
-                stock = await search_medication_stock(
-                    query=str(args.get("query") or ""),
-                    location_slug=slug,
-                    check_other_branches=bool(args.get("check_other_branches", True)),
-                )
-                tool_out = stock
-                for p in (stock.get("products") or []) + (stock.get("other_branch_hits") or []):
-                    pkey = (str(p.get("name", "")), str(p.get("pzn", "")))
-                    if pkey not in seen_product_keys:
-                        seen_product_keys.add(pkey)
-                        collected_products.append(p)
-            elif fn_name == "get_delivery_and_branch_info":
-                tool_out = await get_delivery_and_branch_info(
-                    location_slug=slug,
-                    topic=str(args.get("topic") or "all"),
-                    settings=cfg,
-                )
-            elif fn_name == "search_pubmed":
-                pm_hits = await search_pubmed_sanitized(str(args.get("query") or ""))
-                tool_out = pm_hits
-                for pm in pm_hits:
-                    key = (pm["title"], pm["url"])
-                    if key not in seen_source_keys:
-                        seen_source_keys.add(key)
-                        collected_sources.append(
-                            {
-                                "title": pm["title"],
-                                "url": pm["url"],
-                                "source_type": "pubmed",
-                            }
-                        )
-            elif fn_name == "offer_staff_handoff":
-                handoff_payload = {
-                    "recommended": True,
-                    "reason": str(args.get("reason") or "Persönliche Rücksprache mit unserem Apothekenteam"),
-                    "suggested_question": str(args.get("suggested_question") or user_msg),
-                    "branch_slug": slug,
-                    "branch_title": branch_title,
-                }
-                tool_out = {"status": "handoff_form_enabled", "branch_title": branch_title}
-            else:
-                tool_out = {"error": f"Unbekanntes Tool: {fn_name}"}
-
+        results = await asyncio.gather(
+            *(_exec_tool(tc["name"], args) for tc, args in parsed_calls),
+            return_exceptions=True,
+        )
+        for (tc, _args), res in zip(parsed_calls, results):
+            payload = {"error": str(res)} if isinstance(res, Exception) else res
             convo.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": json.dumps(tool_out, ensure_ascii=False)[:9000],
+                    "content": json.dumps(payload, ensure_ascii=False)[:9000],
                 }
             )
+
+    # Sort products: in-stock primary branch first
+    collected_products.sort(
+        key=lambda p: (
+            0 if (p.get("branch_slug") == slug and p.get("in_stock")) else (1 if p.get("in_stock") else 2)
+        )
+    )
+
+    direct_clean = _strip_raw_tool_calls(last_reply.get("text") or "")
+    final_thinking = ""
+    final_model = str(last_reply.get("model") or "")
+
+    if not tools_were_called and not raw_tool_leak and direct_clean:
+        reply_text = direct_clean
+        yield {"type": "token", "delta": reply_text}
     else:
-        last_reply = await router.chat(
-            messages=convo,
+        yield {"type": "status", "label": "Werte Ergebnisse aus & formuliere Antwort…"}
+        synth_messages = [
+            *convo,
+            {
+                "role": "user",
+                "content": (
+                    "Alle Recherchen liegen nun vollständig vor. Denke ganz kurz nach (2–3 knappe Sätze) "
+                    "und formuliere dann eine freundliche, verständliche, gut strukturierte Antwort auf Deutsch "
+                    "mit konkreter Erklärung der passenden Eigenmarken/Präparate, Wirkstoffe und Anwendungshinweise. "
+                    "Rufe keine Tools mehr auf und gib keine XML- oder Funktions-Tags aus."
+                ),
+            },
+        ]
+        streamed_text_parts: list[str] = []
+        streamed_think_parts: list[str] = []
+        suppress_raw_xml = False
+        async for ev in router.stream_lemonade_chat(
+            messages=synth_messages,
             privacy="local_only",
-            prefer_frontier=False,
             temperature=0.25,
             max_tokens=1600,
-            enable_thinking=False,
-        )
+            enable_thinking=True,
+        ):
+            ev_type = ev.get("type")
+            if ev_type == "thinking" and ev.get("delta"):
+                streamed_think_parts.append(ev["delta"])
+                yield {"type": "thinking", "delta": ev["delta"]}
+            elif ev_type == "token" and ev.get("delta"):
+                delta_str = str(ev["delta"])
+                streamed_text_parts.append(delta_str)
+                if not suppress_raw_xml:
+                    if "<tool_call" in delta_str.lower() or "<function=" in delta_str.lower():
+                        suppress_raw_xml = True
+                        before_tag = _strip_raw_tool_calls(delta_str)
+                        if before_tag:
+                            yield {"type": "token", "delta": before_tag}
+                    else:
+                        yield {"type": "token", "delta": delta_str}
+            elif ev_type == "done":
+                final_model = str(ev.get("model") or final_model)
+                if ev.get("thinking"):
+                    final_thinking = str(ev["thinking"])
 
-    reply_text = (last_reply.get("text") or "").strip()
+        if not final_thinking:
+            final_thinking = "".join(streamed_think_parts).strip()
+        reply_text = _strip_raw_tool_calls("".join(streamed_text_parts))
+
     if not reply_text:
         reply_text = (
             f"Ich konnte dazu leider keine abschließende Auskunft finden. "
@@ -863,12 +1105,34 @@ async def run_website_pharmacist_chat(
                 "branch_title": branch_title,
             }
 
-    return {
+    yield {
+        "type": "done",
         "reply": reply_text,
+        "thinking": final_thinking,
         "products": collected_products[:6],
         "sources": collected_sources[:6],
         "handoff": handoff_payload,
         "branch_slug": slug,
         "branch_title": branch_title,
-        "model": last_reply.get("model", ""),
+        "model": final_model,
     }
+
+
+async def run_website_pharmacist_chat(
+    message: str,
+    *,
+    history: list[dict[str, str]] | None = None,
+    location_slug: str = "wertingen",
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Run the privacy-locked local_only Online-Apotheker chat loop and return final response dict."""
+    final_result: dict[str, Any] = {}
+    async for ev in stream_website_pharmacist_chat(
+        message,
+        history=history,
+        location_slug=location_slug,
+        settings=settings,
+    ):
+        if ev.get("type") == "done":
+            final_result = {k: v for k, v in ev.items() if k != "type"}
+    return final_result
