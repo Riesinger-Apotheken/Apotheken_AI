@@ -215,6 +215,7 @@ async def test_run_website_pharmacist_chat_tool_loop_enforces_local_only(tmp_pat
 
     async def fake_stream(**kwargs):
         assert kwargs["privacy"] == "local_only"
+        assert kwargs["fast"] is True
         yield {"type": "thinking", "delta": "Prüfe Schlaf Gut und Rückfrage."}
         yield {"type": "token", "delta": "Hierzu empfehle ich Ihnen unsere Eigenmarke "}
         yield {"type": "token", "delta": "sowie eine kurze Rücksprache mit unserem Team."}
@@ -292,6 +293,7 @@ async def test_run_website_pharmacist_chat_tool_loop_enforces_local_only(tmp_pat
     assert res["handoff"]["recommended"] is True
     assert res["sources"][0]["title"] == "Eigenmarken-Wiki: Riesinger Schlaf Gut"
     assert fake_router.chat_with_tools.call_args_list[0].kwargs["privacy"] == "local_only"
+    assert fake_router.chat_with_tools.call_args_list[0].kwargs["fast"] is True
 
 
 @pytest.mark.anyio

@@ -8,7 +8,7 @@ import re
 import urllib.parse
 import uuid
 from collections.abc import AsyncIterator
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -58,9 +58,44 @@ STUB_HEADING_RE = re.compile(r"^#{1,6}\s+[^\n]+:\s*$", flags=re.MULTILINE)
 STUB_BULLET_RE = re.compile(r"^[-*]\s*$", flags=re.MULTILINE)
 
 _WEBSITE_FILE_SNAPSHOTS: dict[str, tuple[int, str]] = {}
+_SNAPSHOTS_LOADED: bool = False
 _CACHED_RAG_CONTEXT: str = ""
 _LAST_RAG_SYNC_TS: float = 0.0
 _SYNC_LOCK = asyncio.Lock()
+
+
+def _snapshot_file_path(cfg: Settings) -> Path | None:
+    if not cfg.data_dir:
+        return None
+    return Path(cfg.data_dir) / "website_kb_snapshots.json"
+
+
+def _load_website_snapshots(cfg: Settings) -> None:
+    global _SNAPSHOTS_LOADED
+    _SNAPSHOTS_LOADED = True
+    snap_path = _snapshot_file_path(cfg)
+    if snap_path is None or not snap_path.is_file():
+        return
+    try:
+        raw = json.loads(snap_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, list) and len(v) == 2:
+                    _WEBSITE_FILE_SNAPSHOTS[str(k)] = (int(v[0]), str(v[1]))
+    except Exception as exc:
+        logger.debug("Ignoring unreadable website KB snapshot cache: %s", exc)
+
+
+def _save_website_snapshots(cfg: Settings) -> None:
+    snap_path = _snapshot_file_path(cfg)
+    if snap_path is None:
+        return
+    try:
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {k: [v[0], v[1]] for k, v in _WEBSITE_FILE_SNAPSHOTS.items()}
+        snap_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        logger.debug("Could not persist website KB snapshot cache: %s", exc)
 
 RAW_TOOL_CALL_RE = re.compile(
     r"(?:<think>.*?</think>|<tool_call>.*?</tool_call>|<tool_call>.*$|<function=[^>]*>.*?</function>)",
@@ -206,6 +241,8 @@ async def sync_website_public_kb(
     async with _SYNC_LOCK:
         global _CACHED_RAG_CONTEXT, _LAST_RAG_SYNC_TS
         cfg = settings or get_settings()
+        if not _SNAPSHOTS_LOADED and not force_reindex_all:
+            _load_website_snapshots(cfg)
         nc = get_staff_nc()
         qdrant = await ensure_website_collection(cfg)
         collection_name = cfg.website_qdrant_collection
@@ -306,6 +343,10 @@ async def sync_website_public_kb(
                             )
                 except Exception as exc:
                     skipped.append(f"website_rag: {exc}")
+
+            snap_path = _snapshot_file_path(cfg)
+            if indexed_files > 0 or pruned_files > 0 or (snap_path is not None and not snap_path.exists()):
+                _save_website_snapshots(cfg)
 
             return {
                 "collection": collection_name,
@@ -964,6 +1005,10 @@ async def stream_website_pharmacist_chat(
                 "branch_slug": slug,
                 "branch_title": branch_title,
             }
+            snap_path = _snapshot_file_path(cfg)
+            if indexed_files > 0 or pruned_files > 0 or (snap_path is not None and not snap_path.exists()):
+                _save_website_snapshots(cfg)
+
             return {"status": "handoff_form_enabled", "branch_title": branch_title}
         return {"error": f"Unbekanntes Tool: {fn_name}"}
 
@@ -973,6 +1018,7 @@ async def stream_website_pharmacist_chat(
             tools=_WEBSITE_BOT_TOOLS,
             privacy="local_only",
             prefer_frontier=False,
+            fast=True,
             temperature=0.2,
             max_tokens=512,
             enable_thinking=False,
@@ -1024,7 +1070,7 @@ async def stream_website_pharmacist_chat(
                 {
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": json.dumps(payload, ensure_ascii=False)[:9000],
+                    "content": json.dumps(payload, ensure_ascii=False)[:4500],
                 }
             )
 
@@ -1049,46 +1095,55 @@ async def stream_website_pharmacist_chat(
             {
                 "role": "user",
                 "content": (
-                    "Alle Recherchen liegen nun vollständig vor. Denke ganz kurz nach (2–3 knappe Sätze) "
-                    "und formuliere dann eine freundliche, verständliche, gut strukturierte Antwort auf Deutsch "
-                    "mit konkreter Erklärung der passenden Eigenmarken/Präparate, Wirkstoffe und Anwendungshinweise. "
-                    "Rufe keine Tools mehr auf und gib keine XML- oder Funktions-Tags aus."
+                    "Alle Recherchen liegen nun vollständig vor. Denke auf Deutsch sehr kurz nach "
+                    "(maximal 3 knappe Stichpunkte) und formuliere dann eine freundliche, verständliche, "
+                    "kompakte Antwort auf Deutsch (ca. 150–250 Wörter) mit konkreter Erklärung der passenden "
+                    "Eigenmarken/Präparate, Wirkstoffe und Anwendungshinweise. Rufe keine Tools mehr auf und "
+                    "gib keine XML- oder Funktions-Tags aus."
                 ),
             },
         ]
         streamed_text_parts: list[str] = []
         streamed_think_parts: list[str] = []
-        suppress_raw_xml = False
-        async for ev in router.stream_lemonade_chat(
-            messages=synth_messages,
-            privacy="local_only",
-            temperature=0.25,
-            max_tokens=1600,
-            enable_thinking=True,
-        ):
-            ev_type = ev.get("type")
-            if ev_type == "thinking" and ev.get("delta"):
-                streamed_think_parts.append(ev["delta"])
-                yield {"type": "thinking", "delta": ev["delta"]}
-            elif ev_type == "token" and ev.get("delta"):
-                delta_str = str(ev["delta"])
-                streamed_text_parts.append(delta_str)
-                if not suppress_raw_xml:
-                    if "<tool_call" in delta_str.lower() or "<function=" in delta_str.lower():
-                        suppress_raw_xml = True
-                        before_tag = _strip_raw_tool_calls(delta_str)
-                        if before_tag:
-                            yield {"type": "token", "delta": before_tag}
-                    else:
-                        yield {"type": "token", "delta": delta_str}
-            elif ev_type == "done":
-                final_model = str(ev.get("model") or final_model)
-                if ev.get("thinking"):
-                    final_thinking = str(ev["thinking"])
+        reply_text = ""
 
-        if not final_thinking:
-            final_thinking = "".join(streamed_think_parts).strip()
-        reply_text = _strip_raw_tool_calls("".join(streamed_text_parts))
+        # Stream synthesis with thinking enabled; retry once without thinking if budget exhausted before tokens
+        for use_thinking, max_tok in ((True, 2400), (False, 1200)):
+            streamed_text_parts.clear()
+            suppress_raw_xml = False
+            async for ev in router.stream_lemonade_chat(
+                messages=synth_messages,
+                privacy="local_only",
+                fast=True,
+                temperature=0.25,
+                max_tokens=max_tok,
+                enable_thinking=use_thinking,
+            ):
+                ev_type = ev.get("type")
+                if use_thinking and ev_type == "thinking" and ev.get("delta"):
+                    streamed_think_parts.append(ev["delta"])
+                    yield {"type": "thinking", "delta": ev["delta"]}
+                elif ev_type == "token" and ev.get("delta"):
+                    delta_str = str(ev["delta"])
+                    streamed_text_parts.append(delta_str)
+                    if not suppress_raw_xml:
+                        if "<tool_call" in delta_str.lower() or "<function=" in delta_str.lower():
+                            suppress_raw_xml = True
+                            before_tag = _strip_raw_tool_calls(delta_str)
+                            if before_tag:
+                                yield {"type": "token", "delta": before_tag}
+                        else:
+                            yield {"type": "token", "delta": delta_str}
+                elif ev_type == "done":
+                    final_model = str(ev.get("model") or final_model)
+                    if use_thinking and ev.get("thinking"):
+                        final_thinking = str(ev["thinking"])
+
+            if use_thinking and not final_thinking:
+                final_thinking = "".join(streamed_think_parts).strip()
+            reply_text = _strip_raw_tool_calls("".join(streamed_text_parts))
+            if reply_text:
+                break
 
     if not reply_text:
         reply_text = (
