@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll GitHub for Apotheken_AI updates every 2min
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=apotheken-git-sync.service
+
+[Install]
+WantedBy=timers.target

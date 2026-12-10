@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync Apotheken_AI from GitHub and restart Orchestrator on changes
+After=network-online.target apotheken-qdrant.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/ubuntu/apotheken-ai/deploy/git_sync.sh
+StandardOutput=journal
+StandardError=journal

@@ -7,3 +7,6 @@ data/
 logs/
 *.log
 .DS_Store
+.pytest_cache/
+bin/
+.qdrant-initialized

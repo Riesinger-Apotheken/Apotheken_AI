@@ -36,9 +36,11 @@ case "$HOST_ROLE" in
     sleep 1
     install -m 0644 "$SCRIPT_DIR/systemd/apotheken-qdrant.service" /etc/systemd/system/apotheken-qdrant.service
     install -m 0644 "$SCRIPT_DIR/systemd/apotheken-orchestrator.service" /etc/systemd/system/apotheken-orchestrator.service
+    install -m 0644 "$SCRIPT_DIR/systemd/apotheken-git-sync.service" /etc/systemd/system/apotheken-git-sync.service
+    install -m 0644 "$SCRIPT_DIR/systemd/apotheken-git-sync.timer" /etc/systemd/system/apotheken-git-sync.timer
     systemctl daemon-reload
-    systemctl enable --now apotheken-qdrant.service apotheken-orchestrator.service
-    systemctl status --no-pager apotheken-qdrant.service apotheken-orchestrator.service
+    systemctl enable --now apotheken-qdrant.service apotheken-orchestrator.service apotheken-git-sync.timer
+    systemctl status --no-pager apotheken-qdrant.service apotheken-orchestrator.service apotheken-git-sync.timer
     ;;
   pve-intern)
     su -s /bin/bash ubuntu -c '(crontab -l 2>/dev/null | grep -v "nc_hr_approval_filer.py") | crontab -' || true
