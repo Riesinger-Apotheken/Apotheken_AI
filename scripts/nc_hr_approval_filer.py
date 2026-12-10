@@ -160,7 +160,13 @@ def normalize_tokens(text: str) -> list[str]:
 
 def is_valid_person_name(name: str) -> bool:
     clean = (name or "").strip()
-    if not clean or "[" in clean or "]" in clean or "{" in clean or "}" in clean:
+    if not clean:
+        return False
+    if any(ch in clean for ch in ("/", "\\", "[", "]", "{", "}")):
+        return False
+    if ".." in clean or clean.startswith("."):
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in clean):
         return False
     tokens = normalize_tokens(clean)
     if len(tokens) < 2 or len(tokens) > 5:
@@ -168,6 +174,16 @@ def is_valid_person_name(name: str) -> bool:
     if any(t in GENERIC_NAME_STOPWORDS for t in tokens):
         return False
     return all(len(t) >= 2 and any(c.isalpha() for c in t) for t in tokens)
+
+
+def assert_safe_personal_dir(target_folder: str) -> str:
+    clean = (target_folder or "").strip()
+    if not is_valid_person_name(clean):
+        raise ValueError(f"Unsafe target employee folder name rejected: {target_folder!r}")
+    dest_path = PurePosixPath(f"{GF1_PERSONAL_ROOT}/{clean}")
+    if dest_path.parent != PurePosixPath(GF1_PERSONAL_ROOT):
+        raise ValueError(f"Target folder escapes Personal root: {target_folder!r}")
+    return clean
 
 
 def list_gf1_personal_dirs() -> list[str]:
@@ -379,10 +395,11 @@ def file_to_gf1_and_archive(
     target_filename: str,
     dry_run: bool = False,
 ) -> dict[str, Any]:
+    safe_folder = assert_safe_personal_dir(target_folder)
     ts_prefix = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     ts_human = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     src_abs = f"{GF13_BASE}/{cand.rel_path}"
-    dest_dir_abs = f"{GF1_PERSONAL_ROOT}/{target_folder}"
+    dest_dir_abs = f"{GF1_PERSONAL_ROOT}/{safe_folder}"
     archived_abs = f"{GF13_BASE}/{GF13_ARCHIVED_REL}/{ts_prefix}_{cand.name}"
     log_abs = f"{GF13_BASE}/{GF13_LOG_REL}"
 
@@ -400,6 +417,9 @@ def file_to_gf1_and_archive(
 $cfg = json_decode(stream_get_contents(STDIN), true);
 $src = $cfg["src"];
 $destDir = $cfg["dest_dir"];
+if (dirname($destDir) !== "/mnt/ncdata/__groupfolders/1/Personal") {
+    throw new RuntimeException("Path traversal blocked for dest_dir: " . $destDir);
+}
 $baseName = $cfg["dest_name"];
 $archived = $cfg["archived"];
 $logFile = $cfg["log_file"];

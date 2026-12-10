@@ -92,6 +92,17 @@ def get_branch(branch_key: str) -> BranchInfo:
     return RIESINGER_BRANCHES.get((branch_key or "wertingen").lower().strip(), RIESINGER_BRANCHES["wertingen"])
 
 
+def format_branches_footer() -> str:
+    """Single source of truth for all pharmacy locations in footers and slides."""
+    cities = " · ".join(dict.fromkeys(b.city for b in RIESINGER_BRANCHES.values()))
+    return f"Riesinger Apotheken  ·  {cities}"
+
+
+def format_branches_markdown_bullets() -> str:
+    """Render Markdown bullet list of all pharmacy branches directly from RIESINGER_BRANCHES."""
+    return "\n".join(f"- {b.title} ({b.city})" for b in RIESINGER_BRANCHES.values())
+
+
 def apply_local_pii_placeholders(data: Any, pii_map: dict[str, str]) -> Any:
     """Recursively substitute {{PLACEHOLDER}} (and single-brace fallback) tokens strictly locally."""
     if isinstance(data, str):

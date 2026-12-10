@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from apotheken_ai.clients.nextcloud import NextcloudClient
+from apotheken_ai.clients.pool import get_staff_nc
 from apotheken_ai.mcp_servers.mcp_nextcloud import slugify
 from apotheken_ai.templates.master_pptx import (
+    MASTER_TEMPLATE_PATH,
     PresentationSpec,
     SlideItem,
     ensure_master_template,
@@ -26,13 +28,20 @@ async def build_presentation_deck_impl(
     slides: list[dict[str, Any]],
     sources_markdown: str = "",
 ) -> dict[str, Any]:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     await ensure_master_template(nc)
     logo_bytes = await fetch_brand_logo(nc)
+    master_bytes: bytes | None = None
+    try:
+        master_bytes = await nc.download_bytes(MASTER_TEMPLATE_PATH)
+    except Exception:
+        master_bytes = None
 
     slide_models = [SlideItem.model_validate(s) for s in slides]
     spec = PresentationSpec(title=title, subtitle=subtitle, slides=slide_models)
-    pptx_bytes = render_branded_deck(spec, logo_bytes=logo_bytes)
+    pptx_bytes = await asyncio.to_thread(
+        render_branded_deck, spec, logo_bytes=logo_bytes, master_template_bytes=master_bytes
+    )
 
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(topic_slug or title)

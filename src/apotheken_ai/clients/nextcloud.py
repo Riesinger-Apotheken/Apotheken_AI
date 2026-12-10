@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import re
 import struct
@@ -38,7 +39,7 @@ WRITABLE_STAFF_PREFIXES = (
     "Kollektive/Riesinger-Handbuch/",
 )
 
-WRITABLE_VERWALTUNG_PREFIXES = WRITABLE_STAFF_PREFIXES + ("KI-Verwaltung/",)
+WRITABLE_HR_ONLY_PREFIXES = ("KI-Verwaltung/",)
 
 
 @dataclass
@@ -55,15 +56,21 @@ class NCEntry:
 
 
 class NextcloudClient:
-    """Async WebDAV client for Nextcloud with code-enforced isolation guardrails."""
+    """Pooled async WebDAV client enforcing strict staff vs HR Nextcloud compartments."""
 
     def __init__(self, settings: Settings | None = None, allow_verwaltung: bool = False) -> None:
         self.settings = settings or get_settings()
         self.allow_verwaltung = allow_verwaltung
         self.base_url = self.settings.nextcloud_url.rstrip("/")
-        self.user = self.settings.nextcloud_user
+        if allow_verwaltung and self.settings.nextcloud_hr_password:
+            self.user = self.settings.nextcloud_hr_user
+            password = self.settings.nextcloud_hr_password
+        else:
+            self.user = self.settings.nextcloud_user
+            password = self.settings.nextcloud_password
         self.dav_prefix = f"/remote.php/dav/files/{urllib.parse.quote(self.user)}"
-        self.auth = httpx.BasicAuth(self.user, self.settings.nextcloud_password)
+        self.auth = httpx.BasicAuth(self.user, password)
+        self._http: httpx.AsyncClient | None = None
 
     def _normalize_rel(self, rel_path: str) -> str:
         cleaned = rel_path.strip().lstrip("/")
@@ -81,14 +88,19 @@ class NextcloudClient:
             raise PermissionError(
                 f"Access denied by security guardrail: '{norm}' is outside permitted Brain scope."
             )
-        if not self.allow_verwaltung and first_seg in FORBIDDEN_STAFF_ONLY:
+        if self.allow_verwaltung:
+            if first_seg and first_seg != "ki-verwaltung":
+                raise PermissionError(
+                    f"Access denied by HR isolation guardrail: HR client cannot access '{norm}'."
+                )
+        elif first_seg in FORBIDDEN_STAFF_ONLY:
             raise PermissionError(
                 f"Access denied by HR compartment guardrail: '{norm}' requires allow_verwaltung=True."
             )
         return norm
 
     def _assert_writable(self, norm_path: str) -> None:
-        allowed = WRITABLE_VERWALTUNG_PREFIXES if self.allow_verwaltung else WRITABLE_STAFF_PREFIXES
+        allowed = WRITABLE_HR_ONLY_PREFIXES if self.allow_verwaltung else WRITABLE_STAFF_PREFIXES
         if not any(norm_path == p.rstrip("/") or norm_path.startswith(p) for p in allowed):
             raise PermissionError(
                 f"Write denied by security guardrail: '{norm_path}' is read-only. "
@@ -102,17 +114,29 @@ class NextcloudClient:
             suffix += "/"
         return f"{self.base_url}{self.dav_prefix}{suffix}"
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(auth=self.auth, timeout=120.0, follow_redirects=True)
+    def _get_http(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                auth=self.auth,
+                timeout=120.0,
+                follow_redirects=True,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            await self._http.aclose()
+            self._http = None
 
     async def ping(self) -> bool:
-        async with self._client() as client:
-            resp = await client.request(
-                "PROPFIND",
-                self._dav_url("", is_dir=True),
-                headers={"Depth": "0"},
-            )
-            return resp.status_code in (200, 207)
+        client = self._get_http()
+        resp = await client.request(
+            "PROPFIND",
+            self._dav_url("", is_dir=True),
+            headers={"Depth": "0"},
+        )
+        return resp.status_code in (200, 207)
 
     async def propfind_list(self, rel_path: str = "", depth: int = 1) -> list[NCEntry]:
         norm = self._normalize_rel(rel_path)
@@ -124,16 +148,16 @@ class NextcloudClient:
             "<oc:fileid/><oc:tags/>"
             "</d:prop></d:propfind>"
         )
-        async with self._client() as client:
-            resp = await client.request(
-                "PROPFIND",
-                url,
-                headers={"Depth": str(depth), "Content-Type": "application/xml"},
-                content=body,
-            )
-            if resp.status_code == 404:
-                raise FileNotFoundError(f"Nextcloud path not found: {norm}")
-            resp.raise_for_status()
+        client = self._get_http()
+        resp = await client.request(
+            "PROPFIND",
+            url,
+            headers={"Depth": str(depth), "Content-Type": "application/xml"},
+            content=body,
+        )
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Nextcloud path not found: {norm}")
+        resp.raise_for_status()
 
         root = ET.fromstring(resp.text)
         entries: list[NCEntry] = []
@@ -216,28 +240,28 @@ class NextcloudClient:
 
     async def exists(self, rel_path: str) -> bool:
         norm = self._normalize_rel(rel_path)
-        async with self._client() as client:
-            resp = await client.request(
-                "PROPFIND",
-                self._dav_url(norm, is_dir=False),
-                headers={"Depth": "0"},
-            )
-            return resp.status_code in (200, 207)
+        client = self._get_http()
+        resp = await client.request(
+            "PROPFIND",
+            self._dav_url(norm, is_dir=False),
+            headers={"Depth": "0"},
+        )
+        return resp.status_code in (200, 207)
 
     async def download_bytes(self, rel_path: str) -> bytes:
         norm = self._normalize_rel(rel_path)
-        async with self._client() as client:
-            resp = await client.get(self._dav_url(norm, is_dir=False))
-            if resp.status_code == 404:
-                raise FileNotFoundError(f"Nextcloud file not found: {norm}")
-            resp.raise_for_status()
-            return resp.content
+        client = self._get_http()
+        resp = await client.get(self._dav_url(norm, is_dir=False))
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Nextcloud file not found: {norm}")
+        resp.raise_for_status()
+        return resp.content
 
     async def extract_text(self, rel_path: str, max_chars: int = 80000) -> str:
         norm = self._normalize_rel(rel_path)
         raw = await self.download_bytes(norm)
         ext = PurePosixPath(norm).suffix.lower()
-        text = extract_text_from_bytes(raw, ext)
+        text = await asyncio.to_thread(extract_text_from_bytes, raw, ext)
         if len(text) > max_chars:
             return text[:max_chars] + "\n\n[... gekürzt wegen Länge ...]"
         return text
@@ -246,14 +270,14 @@ class NextcloudClient:
         norm = self._normalize_rel(rel_dir)
         self._assert_writable(norm)
         parts = norm.split("/")
-        async with self._client() as client:
-            for i in range(1, len(parts) + 1):
-                sub = "/".join(parts[:i])
-                if sub.lower() == ".collectives":
-                    continue
-                resp = await client.request("MKCOL", self._dav_url(sub, is_dir=True))
-                if resp.status_code not in (201, 405, 301, 302):
-                    resp.raise_for_status()
+        client = self._get_http()
+        for i in range(1, len(parts) + 1):
+            sub = "/".join(parts[:i])
+            if sub.lower() == ".collectives":
+                continue
+            resp = await client.request("MKCOL", self._dav_url(sub, is_dir=True))
+            if resp.status_code not in (201, 405, 301, 302):
+                resp.raise_for_status()
 
     async def upload_bytes(
         self, rel_path: str, data: bytes, content_type: str = "application/octet-stream"
@@ -263,13 +287,13 @@ class NextcloudClient:
         parent = str(PurePosixPath(norm).parent)
         if parent and parent != ".":
             await self.mkcol_p(parent)
-        async with self._client() as client:
-            resp = await client.put(
-                self._dav_url(norm, is_dir=False),
-                content=data,
-                headers={"Content-Type": content_type},
-            )
-            resp.raise_for_status()
+        client = self._get_http()
+        resp = await client.put(
+            self._dav_url(norm, is_dir=False),
+            content=data,
+            headers={"Content-Type": content_type},
+        )
+        resp.raise_for_status()
         return norm
 
     async def upload_markdown(self, rel_path: str, text: str) -> str:
@@ -287,13 +311,13 @@ class NextcloudClient:
         parent = str(PurePosixPath(dst_norm).parent)
         if parent and parent != ".":
             await self.mkcol_p(parent)
-        async with self._client() as client:
-            resp = await client.request(
-                "MOVE",
-                self._dav_url(src_norm, is_dir=False),
-                headers={"Destination": self._dav_url(dst_norm, is_dir=False), "Overwrite": "T"},
-            )
-            resp.raise_for_status()
+        client = self._get_http()
+        resp = await client.request(
+            "MOVE",
+            self._dav_url(src_norm, is_dir=False),
+            headers={"Destination": self._dav_url(dst_norm, is_dir=False), "Overwrite": "T"},
+        )
+        resp.raise_for_status()
         return dst_norm
 
     async def copy_file(self, src_rel_path: str, dst_rel_path: str) -> str:
@@ -303,22 +327,22 @@ class NextcloudClient:
         parent = str(PurePosixPath(dst_norm).parent)
         if parent and parent != ".":
             await self.mkcol_p(parent)
-        async with self._client() as client:
-            resp = await client.request(
-                "COPY",
-                self._dav_url(src_norm, is_dir=False),
-                headers={"Destination": self._dav_url(dst_norm, is_dir=False), "Overwrite": "T"},
-            )
-            resp.raise_for_status()
+        client = self._get_http()
+        resp = await client.request(
+            "COPY",
+            self._dav_url(src_norm, is_dir=False),
+            headers={"Destination": self._dav_url(dst_norm, is_dir=False), "Overwrite": "T"},
+        )
+        resp.raise_for_status()
         return dst_norm
 
     async def delete_file(self, rel_path: str) -> None:
         norm = self._normalize_rel(rel_path)
         self._assert_writable(norm)
-        async with self._client() as client:
-            resp = await client.request("DELETE", self._dav_url(norm, is_dir=False))
-            if resp.status_code not in (200, 204, 404):
-                resp.raise_for_status()
+        client = self._get_http()
+        resp = await client.request("DELETE", self._dav_url(norm, is_dir=False))
+        if resp.status_code not in (200, 204, 404):
+            resp.raise_for_status()
 
 
 def _parse_ole_streams(data: bytes) -> dict[str, bytes]:

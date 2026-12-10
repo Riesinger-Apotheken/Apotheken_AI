@@ -163,13 +163,19 @@ class TestWorkflowPrivacyEnforcement(unittest.IsolatedAsyncioTestCase):
                 "text": payload,
             }
 
+        fake_router = ModelRouter(self.cfg)
+        fake_nc = MagicMock()
+        fake_nc.extract_text = AsyncMock(return_value="")
+
         with (
             patch("apotheken_ai.orchestrator.jobs.get_settings", return_value=self.cfg),
             patch("apotheken_ai.orchestrator.registry.get_settings", return_value=self.cfg),
             patch("apotheken_ai.clients.model_router.get_settings", return_value=self.cfg),
-            patch("apotheken_ai.orchestrator.workflows.brain_query_impl", new=AsyncMock(return_value=[])),
+            patch("apotheken_ai.orchestrator.workflows.admin_docs.get_router", return_value=fake_router),
+            patch("apotheken_ai.orchestrator.workflows.admin_docs.get_staff_nc", return_value=fake_nc),
+            patch("apotheken_ai.orchestrator.workflows.admin_docs.brain_query_impl", new=AsyncMock(return_value=[])),
             patch(
-                "apotheken_ai.orchestrator.workflows.create_din5008_docx_impl",
+                "apotheken_ai.orchestrator.workflows.admin_docs.create_din5008_docx_impl",
                 new=AsyncMock(return_value={"docx_path": "KI-Workspace/01_KI-Review-Staging/Admin-Dokumente/test.docx", "bytes": 100}),
             ),
             patch.object(ModelRouter, "chat", new=fake_chat),
@@ -249,6 +255,7 @@ class TestWorkflowPrivacyEnforcement(unittest.IsolatedAsyncioTestCase):
             "Stellenbeschreibung Frau Erika Müller, geb. am 14.05.1988, Bahnhofstr. 9, 89407 Dillingen.\n"
             "Vertretung: Frau Petra König. Kooperation mit Dr. Klein. Vergütung: 5.400,00 € brutto."
         )
+        fake_router = ModelRouter(self.cfg)
         fake_nc = MagicMock()
         fake_nc.extract_text = AsyncMock(return_value=raw_doc_text)
         fake_nc.upload_markdown = AsyncMock(return_value="ok")
@@ -257,8 +264,9 @@ class TestWorkflowPrivacyEnforcement(unittest.IsolatedAsyncioTestCase):
             patch("apotheken_ai.orchestrator.jobs.get_settings", return_value=self.cfg),
             patch("apotheken_ai.orchestrator.registry.get_settings", return_value=self.cfg),
             patch("apotheken_ai.clients.model_router.get_settings", return_value=self.cfg),
-            patch("apotheken_ai.orchestrator.workflows.NextcloudClient", return_value=fake_nc),
-            patch("apotheken_ai.orchestrator.workflows.create_hr_arbeitsvertrag_impl", new=fake_create_contract),
+            patch("apotheken_ai.orchestrator.workflows.hr.get_router", return_value=fake_router),
+            patch("apotheken_ai.orchestrator.workflows.hr.get_hr_nc", return_value=fake_nc),
+            patch("apotheken_ai.orchestrator.workflows.hr.create_hr_arbeitsvertrag_impl", new=fake_create_contract),
             patch.object(ModelRouter, "chat", new=fake_chat),
         ):
             hr_raw_params = {
@@ -368,29 +376,30 @@ class TestJobStorageAndRetention(unittest.TestCase):
             self.assertEqual(hr_params["local_pii"]["first_name"], "Erika")
             self.assertIn("B987654321", admin_params["instructions"])
 
-            jobs_dir = self.tmp_path / "jobs"
-            self.assertEqual(stat.S_IMODE(jobs_dir.stat().st_mode), 0o700)
+            db_file = self.tmp_path / "orchestrator.db"
+            self.assertTrue(db_file.exists())
+            self.assertEqual(stat.S_IMODE(db_file.stat().st_mode), 0o600)
 
-            hr_file = jobs_dir / f"{hr_job.job_id}.json"
-            self.assertEqual(stat.S_IMODE(hr_file.stat().st_mode), 0o600)
-            raw_hr_disk = hr_file.read_text(encoding="utf-8")
+            loaded_hr = load_job(hr_job.job_id)
+            assert loaded_hr is not None
+            raw_hr_disk = loaded_hr.model_dump_json()
             for secret in ("Erika", "Musterfrau", "02.03.1990", "Musterweg 5", "3.900,00", "3900 EUR", "Sonja Weber", "0171-9988776"):
                 self.assertNotIn(secret, raw_hr_disk)
+            self.assertEqual(loaded_hr.params["local_pii"]["redacted"], True)
+            self.assertIn("first_name", loaded_hr.params["local_pii"]["provided_keys"])
 
-            admin_file = jobs_dir / f"{admin_job.job_id}.json"
-            raw_admin_disk = admin_file.read_text(encoding="utf-8")
+            loaded_admin = load_job(admin_job.job_id)
+            assert loaded_admin is not None
+            raw_admin_disk = loaded_admin.model_dump_json()
             self.assertNotIn("B987654321", raw_admin_disk)
             self.assertNotIn("Sonja Weber", raw_admin_disk)
 
-            loaded = load_job(hr_job.job_id)
-            assert loaded is not None
-            self.assertEqual(loaded.params["local_pii"]["redacted"], True)
-            self.assertIn("first_name", loaded.params["local_pii"]["provided_keys"])
-
-            # Write a legacy plaintext expired HR job (>24h) and a legacy plaintext recent admin job (0644)
+            # Simulate legacy plaintext JSON files in data/jobs/ (valid 12-hex job IDs)
+            jobs_dir = self.tmp_path / "jobs"
+            jobs_dir.mkdir(parents=True, exist_ok=True)
             old_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=30)).isoformat()
             expired_hr = {
-                "job_id": "legacyoldhr1",
+                "job_id": "aabbccddeeff",
                 "job_type": "hr_doc",
                 "status": "completed",
                 "created_at": old_ts,
@@ -400,12 +409,12 @@ class TestJobStorageAndRetention(unittest.TestCase):
                 "result": {},
                 "error": "",
             }
-            expired_path = jobs_dir / "legacyoldhr1.json"
+            expired_path = jobs_dir / "aabbccddeeff.json"
             expired_path.write_text(json.dumps(expired_hr), encoding="utf-8")
 
             recent_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat()
             legacy_admin = {
-                "job_id": "legacyadmin1",
+                "job_id": "001122334455",
                 "job_type": "admin_doc",
                 "status": "completed",
                 "created_at": recent_ts,
@@ -415,23 +424,22 @@ class TestJobStorageAndRetention(unittest.TestCase):
                 "result": {},
                 "error": "",
             }
-            legacy_admin_path = jobs_dir / "legacyadmin1.json"
+            legacy_admin_path = jobs_dir / "001122334455.json"
             legacy_admin_path.write_text(json.dumps(legacy_admin), encoding="utf-8")
             os.chmod(legacy_admin_path, 0o644)
 
-            # Reading via API helpers immediately redacts even before cleanup runs
-            listed = {j.job_id: j for j in list_jobs(limit=20)}
-            self.assertNotIn("Klaus Becker", str(listed["legacyadmin1"].model_dump()))
-
             summary = cleanup_and_scrub_jobs_on_disk()
             self.assertEqual(summary["deleted"], 1)
-            self.assertGreaterEqual(summary["scrubbed"], 1)
+            self.assertGreaterEqual(summary["migrated"], 1)
             self.assertFalse(expired_path.exists())
-            self.assertTrue(legacy_admin_path.exists())
-            self.assertEqual(stat.S_IMODE(legacy_admin_path.stat().st_mode), 0o600)
-            cleaned_disk = legacy_admin_path.read_text(encoding="utf-8")
-            self.assertNotIn("Klaus Becker", cleaned_disk)
-            self.assertNotIn("0151-22334455", cleaned_disk)
+            self.assertFalse(legacy_admin_path.exists())
+            self.assertIsNone(load_job("aabbccddeeff"))
+
+            migrated_admin = load_job("001122334455")
+            assert migrated_admin is not None
+            self.assertNotIn("Klaus Becker", migrated_admin.model_dump_json())
+            self.assertNotIn("0151-22334455", migrated_admin.model_dump_json())
+            self.assertEqual(len(list_jobs(limit=20)), 3)
 
 
 if __name__ == "__main__":

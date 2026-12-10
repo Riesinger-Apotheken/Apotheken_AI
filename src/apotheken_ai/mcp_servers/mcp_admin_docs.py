@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 from pathlib import PurePosixPath
@@ -7,8 +8,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from apotheken_ai.clients.model_router import ModelRouter
-from apotheken_ai.clients.nextcloud import NextcloudClient
+from apotheken_ai.clients.pool import get_hr_nc, get_router, get_staff_nc
 from apotheken_ai.mcp_servers.mcp_nextcloud import slugify
 from apotheken_ai.templates.corporate_docx import (
     render_arbeitsvertrag,
@@ -45,9 +45,10 @@ async def create_din5008_docx_impl(
     signer_lines: list[str] | None = None,
     attachments: list[str] | None = None,
 ) -> dict[str, Any]:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     logo = await fetch_brand_logo(nc)
-    docx_bytes = render_din5008_letter(
+    docx_bytes = await asyncio.to_thread(
+        render_din5008_letter,
         branch_key=branch_key,
         recipient_lines=recipient_lines,
         meta_fields=meta_fields,
@@ -75,9 +76,11 @@ async def create_hr_arbeitsvertrag_impl(
     clauses: list[dict[str, str]],
     employee_name: str = "",
 ) -> dict[str, Any]:
-    nc = NextcloudClient(allow_verwaltung=True)
-    logo = await fetch_brand_logo(nc)
-    docx_bytes = render_arbeitsvertrag(
+    nc_staff = get_staff_nc()
+    nc_hr = get_hr_nc()
+    logo = await fetch_brand_logo(nc_staff)
+    docx_bytes = await asyncio.to_thread(
+        render_arbeitsvertrag,
         branch_key=branch_key,
         title=title,
         employer_block=employer_block,
@@ -89,7 +92,7 @@ async def create_hr_arbeitsvertrag_impl(
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
     out_path = f"KI-Verwaltung/01_Arbeitsvertraege-Entwuerfe/{date_prefix}_{clean_slug}.docx"
-    await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
+    await nc_hr.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
     return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
 
 
@@ -103,9 +106,11 @@ async def create_hr_arbeitszeugnis_impl(
     closing_paragraph: str,
     employee_name: str = "",
 ) -> dict[str, Any]:
-    nc = NextcloudClient(allow_verwaltung=True)
-    logo = await fetch_brand_logo(nc)
-    docx_bytes = render_arbeitszeugnis(
+    nc_staff = get_staff_nc()
+    nc_hr = get_hr_nc()
+    logo = await fetch_brand_logo(nc_staff)
+    docx_bytes = await asyncio.to_thread(
+        render_arbeitszeugnis,
         branch_key=branch_key,
         title=title,
         intro_paragraph=intro_paragraph,
@@ -118,7 +123,7 @@ async def create_hr_arbeitszeugnis_impl(
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
     out_path = f"KI-Verwaltung/02_Arbeitszeugnisse-Entwuerfe/{date_prefix}_{clean_slug}.docx"
-    await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
+    await nc_hr.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
     return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
 
 
@@ -130,9 +135,11 @@ async def create_hr_stellenbeschreibung_impl(
     sections: list[dict[str, Any]],
     employee_name: str = "",
 ) -> dict[str, Any]:
-    nc = NextcloudClient(allow_verwaltung=True)
-    logo = await fetch_brand_logo(nc)
-    docx_bytes = render_stellenbeschreibung(
+    nc_staff = get_staff_nc()
+    nc_hr = get_hr_nc()
+    logo = await fetch_brand_logo(nc_staff)
+    docx_bytes = await asyncio.to_thread(
+        render_stellenbeschreibung,
         branch_key=branch_key,
         title=title,
         meta_card=meta_card,
@@ -143,12 +150,12 @@ async def create_hr_stellenbeschreibung_impl(
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(filename_slug or title)
     out_path = f"KI-Verwaltung/03_Stellenbeschreibungen-Entwuerfe/{date_prefix}_{clean_slug}.docx"
-    await nc.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
+    await nc_hr.upload_bytes(out_path, docx_bytes, content_type=DOCX_MIME)
     return {"docx_path": out_path, "bytes": len(docx_bytes), "compartment": "KI-Verwaltung"}
 
 
 async def list_existing_qms_templates_impl() -> dict[str, list[str]]:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     qms_files = await nc.walk_files("QMS_Fortbildungen/QMS-Formulare", max_files=100)
     pdl_files = await nc.walk_files("Riesinger-Apotheken/pDL_Informationen", max_files=100)
     return {
@@ -158,8 +165,8 @@ async def list_existing_qms_templates_impl() -> dict[str, list[str]]:
 
 
 async def transcribe_nextcloud_audio_impl(nc_audio_path: str) -> str:
-    nc = NextcloudClient()
-    router = ModelRouter()
+    nc = get_staff_nc()
+    router = get_router()
     audio_bytes = await nc.download_bytes(nc_audio_path)
     filename = PurePosixPath(nc_audio_path).name
     return await router.transcribe(audio_bytes, filename=filename)

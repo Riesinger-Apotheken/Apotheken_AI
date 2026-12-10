@@ -30,17 +30,24 @@ class Settings(BaseSettings):
         "gemini-3.5-flash-lite",
     ]
 
-    # Nextcloud (outbound HTTPS via reverse proxy)
+    # Nextcloud (outbound HTTPS via reverse proxy — separate staff & HR accounts)
     nextcloud_url: str = "https://nextcloud.apo-riesinger.de"
     nextcloud_user: str = "ai-brain"
     nextcloud_password: str = ""
+    nextcloud_hr_user: str = "ai-hr-brain"
+    nextcloud_hr_password: str = ""
 
     # Vector DB (Qdrant on pve-agent)
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "riesinger_brain"
 
-    # Orchestrator auth, paths & job retention
+    # Orchestrator auth, concurrency & job retention
     orchestrator_api_key: str = ""
+    orchestrator_staff_api_key: str = ""
+    orchestrator_role_tokens_json: str = ""
+    gemini_timeout_seconds: float = 105.0
+    local_llm_concurrency: int = 1
+    cloud_llm_concurrency: int = 3
     agents_dir: Path = Path("agents")
     data_dir: Path = Path("data")
     job_retention_hours: int = 168

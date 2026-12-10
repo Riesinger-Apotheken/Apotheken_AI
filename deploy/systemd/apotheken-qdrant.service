@@ -1,0 +1,19 @@
+[Unit]
+Description=Riesinger Apotheken Qdrant Vector Store
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/apotheken-ai
+ExecStart=/home/ubuntu/apotheken-ai/bin/qdrant --config-path /home/ubuntu/apotheken-ai/qdrant_config.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

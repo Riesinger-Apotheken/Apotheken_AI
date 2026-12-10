@@ -13,6 +13,7 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
 from apotheken_ai.clients.nextcloud import NextcloudClient
+from apotheken_ai.templates.corporate_docx import format_branches_footer
 
 # Pharmacy-clean executive palette
 COLOR_PRIMARY = RGBColor(0x0F, 0x4C, 0x5C)       # Deep apothecary teal
@@ -60,7 +61,7 @@ class SlideItem(BaseModel):
 class PresentationSpec(BaseModel):
     title: str
     subtitle: str = "Riesinger Apotheken — Interne Fortbildung & Wissen"
-    footer_label: str = "Riesinger Apotheken  ·  Wertingen · Dillingen · Meitingen · Buttenwiesen · Gundelfingen"
+    footer_label: str = Field(default_factory=format_branches_footer)
     slides: list[SlideItem]
 
 
@@ -257,12 +258,34 @@ def _add_header_titles(slide, title: str, subtitle: str) -> None:
         _add_text_box(slide, 0.6, 1.08, 11.4, 0.36, subtitle, font_size=13, color=COLOR_MUTED)
 
 
-def render_branded_deck(spec: PresentationSpec, logo_bytes: bytes | None = None) -> bytes:
-    """Render an executive 16:9 Riesinger-branded PowerPoint deck with rich visual layouts."""
+def _load_presentation_base(master_template_bytes: bytes | None) -> Presentation:
+    """Load Riesinger Master 16:9 .pptx theme while clearing sample template slides."""
+    if master_template_bytes:
+        try:
+            prs = Presentation(io.BytesIO(master_template_bytes))
+            for idx in range(len(prs.slides) - 1, -1, -1):
+                r_id = prs.slides._sldIdLst[idx].rId
+                prs.part.drop_rel(r_id)
+                del prs.slides._sldIdLst[idx]
+            return prs
+        except Exception:
+            pass
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
-    blank_layout = prs.slide_layouts[6]
+    return prs
+
+
+def render_branded_deck(
+    spec: PresentationSpec,
+    logo_bytes: bytes | None = None,
+    master_template_bytes: bytes | None = None,
+) -> bytes:
+    """Render an executive 16:9 Riesinger-branded PowerPoint deck with rich visual layouts."""
+    prs = _load_presentation_base(master_template_bytes)
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank_layout = prs.slide_layouts[6] if len(prs.slide_layouts) > 6 else prs.slide_layouts[-1]
 
     accent = _extract_dominant_accent(logo_bytes) or COLOR_ACCENT
     total_slides = 1 + len(spec.slides)

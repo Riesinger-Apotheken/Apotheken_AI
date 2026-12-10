@@ -7,7 +7,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from apotheken_ai.clients.nextcloud import NextcloudClient
+from apotheken_ai.clients.pool import get_staff_nc
 
 mcp = MCPServer("mcp-nextcloud")
 
@@ -88,7 +88,7 @@ def format_three_speed_sop(
 
 
 async def nc_list_files_impl(path: str = "KI-Workspace") -> list[dict[str, Any]]:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     entries = await nc.propfind_list(path, depth=1)
     return [
         {
@@ -103,7 +103,7 @@ async def nc_list_files_impl(path: str = "KI-Workspace") -> list[dict[str, Any]]
 
 
 async def nc_read_file_text_impl(path: str, max_chars: int = 30000) -> str:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     return await nc.extract_text(path, max_chars=max_chars)
 
 
@@ -120,7 +120,7 @@ async def nc_write_staged_sop_impl(
     ai_privacy: str = "public_ok",
     source_ref: str = "",
 ) -> dict[str, str]:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     clean_slug = slugify(slug or title)
     md = format_three_speed_sop(
         title=title,
@@ -143,7 +143,7 @@ async def nc_write_staged_sop_impl(
 async def nc_promote_sop_to_handbook_impl(
     staged_filename: str, category: str = ""
 ) -> dict[str, Any]:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     raw_ref = staged_filename.strip().lstrip("/")
     if "/" in raw_ref:
         src = raw_ref
@@ -221,7 +221,7 @@ async def nc_promote_sop_to_handbook_impl(
 async def nc_log_missing_knowledge_impl(
     question: str, asked_by_role: str = "Mitarbeiter", suggested_owner: str = "Filialleitung"
 ) -> dict[str, str]:
-    nc = NextcloudClient()
+    nc = get_staff_nc()
     log_path = "KI-Workspace/01_KI-Review-Staging/Offene-Wissensluecken/wissensluecken.md"
     existing = ""
     try:

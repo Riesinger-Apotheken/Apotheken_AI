@@ -1,0 +1,41 @@
+pdl_blutdruck:
+  doc_types: []
+  keywords: ["blutdruck", "pdl", "risikoerfassung", "hypertonie"]
+  guidance: |
+    FACHLICHE VORGABEN (pDL Standardisierte Risikoerfassung hoher Blutdruck):
+    - Es erfolgen 3 Blutdruckmessungen im Abstand von 1-2 Minuten in Ruhe.
+    - Für die Bewertung und das Ergebnisprotokoll wird der Mittelwert aus der 2. und 3. Messung berechnet.
+    - Berechtigt zur Durchführung sind Apotheker:innen UND geschulte PTA.
+    - Abrechnung erfolgt vierteljährlich über den Nacht- und Notdienstfonds (NNF) mittels Sonderbeleg (NICHT über die KV und NICHT über das NRF); Ergebnisübergabe an Patient/Arzt, nicht an die KV.
+
+phm_42_euro:
+  doc_types: []
+  keywords: ["phm", "pflegehilfsmittel", "42", "sgb xi", "auftragsrabatt"]
+  guidance: |
+    FACHLICHE VORGABEN (Pflegehilfsmittel zum Verbrauch, § 40 SGB XI):
+    - Bewahre jede Zahlen-, Rabatt-, Grenz- und Benennungsregel exakt wie im Quelltext.
+    - Gesetzlicher Kassenhöchstbetrag SGB XI = 42 € pro Monat:
+      * Warenwert <= 42 € -> 100 % Auftragsrabatt (0 € Eigenanteil).
+      * Warenwert > 42 € -> 42 € Abzug beim Gesamtbetrag (Patient trägt die Differenz).
+
+retax_einspruch:
+  doc_types: ["retax_einspruch"]
+  keywords: ["retax", "retaxation", "sonderkennzeichen", "rahmenvertrag"]
+  guidance: |
+    FACHLICHE VORGABEN (Retax-Einspruch):
+    - Prüfe die interne QMS-Schwelle (Bearbeitung ab 20 €).
+    - Argumentiere präzise mit dem Rahmenvertrag nach § 129 SGB V (insbesondere § 3 / § 6 Heilung formaler Fehler und Unverhältnismäßigkeit von Nullretaxationen) sowie § 17 Abs. 5 ApBetrO (ärztliche Rücksprache und Dokumentation).
+
+arzt_ruecksprache:
+  doc_types: ["arzt_ruecksprache"]
+  keywords: ["arztrücksprache", "arzt-rücksprache", "dosierung", "interaktion"]
+  guidance: |
+    FACHLICHE VORGABEN (Pharmazeutische Arztrücksprache):
+    - Dokumentiere Anlass nach § 17 Abs. 5 ApBetrO (Unklarheit, Dosierung, Interaktion oder Aut-idem-Ersatz) mit konkretem Änderungs-/Freigabevorschlag und Rückrufbitte.
+
+lieferanten_reklamation:
+  doc_types: ["lieferanten_reklamation"]
+  keywords: ["reklamation", "retoure", "kühlkette", "defekt", "charge"]
+  guidance: |
+    FACHLICHE VORGABEN (Lieferanten-Reklamation / Retoure):
+    - PZN, Chargenbezeichnung (falls bekannt als Platzhalter [Charge]), Lieferschein-/Bestellnummer [Nr.], Reklamationsgrund (Bruch, Kühlkettenunterbrechung, Fehlmenge) und klare Frist für Gutschrift/Ersatzlieferung angeben.
