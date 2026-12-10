@@ -22,22 +22,30 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 case "$HOST_ROLE" in
   pve-agent)
+    su -s /bin/bash ubuntu -c '(crontab -l 2>/dev/null | grep -v "service_ctl.sh") | crontab -' || true
     if [[ -x /home/ubuntu/apotheken-ai/scripts/service_ctl.sh ]]; then
       su -s /bin/bash ubuntu -c "/home/ubuntu/apotheken-ai/scripts/service_ctl.sh stop" || true
     fi
+    if ! systemctl is-active --quiet apotheken-orchestrator.service; then
+      pkill -u ubuntu -f "uvicorn apotheken_ai\.server:app" || true
+    fi
+    if ! systemctl is-active --quiet apotheken-qdrant.service; then
+      pkill -u ubuntu -f "/home/ubuntu/apotheken-ai/bin/qdrant" || true
+    fi
+    rm -f /home/ubuntu/apotheken-ai/data/orchestrator.pid /home/ubuntu/apotheken-ai/data/qdrant.pid
+    sleep 1
     install -m 0644 "$SCRIPT_DIR/systemd/apotheken-qdrant.service" /etc/systemd/system/apotheken-qdrant.service
     install -m 0644 "$SCRIPT_DIR/systemd/apotheken-orchestrator.service" /etc/systemd/system/apotheken-orchestrator.service
     systemctl daemon-reload
     systemctl enable --now apotheken-qdrant.service apotheken-orchestrator.service
-    su -s /bin/bash ubuntu -c '(crontab -l 2>/dev/null | grep -v "service_ctl.sh") | crontab -' || true
     systemctl status --no-pager apotheken-qdrant.service apotheken-orchestrator.service
     ;;
   pve-intern)
+    su -s /bin/bash ubuntu -c '(crontab -l 2>/dev/null | grep -v "nc_hr_approval_filer.py") | crontab -' || true
     install -m 0644 "$SCRIPT_DIR/systemd/nc-hr-approval-filer.service" /etc/systemd/system/nc-hr-approval-filer.service
     install -m 0644 "$SCRIPT_DIR/systemd/nc-hr-approval-filer.timer" /etc/systemd/system/nc-hr-approval-filer.timer
     systemctl daemon-reload
     systemctl enable --now nc-hr-approval-filer.timer
-    su -s /bin/bash ubuntu -c '(crontab -l 2>/dev/null | grep -v "nc_hr_approval_filer.py") | crontab -' || true
     systemctl status --no-pager nc-hr-approval-filer.timer
     ;;
   *)
