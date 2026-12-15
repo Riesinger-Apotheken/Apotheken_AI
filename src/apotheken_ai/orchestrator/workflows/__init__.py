@@ -24,6 +24,9 @@ from apotheken_ai.orchestrator.workflows.website_bot import (
     stream_website_pharmacist_chat,
     sync_website_public_kb,
 )
+from apotheken_ai.orchestrator.workflows.website_news import (
+    draft_website_news_article,
+)
 
 
 def get_registered_agent_ids() -> list[str]:
@@ -34,6 +37,7 @@ __all__ = [
     "_scrub_names",
     "bootstrap_nextcloud_brain",
     "document_new_agent_hook",
+    "draft_website_news_article",
     "get_registered_agent_ids",
     "inbox_watcher_loop",
     "process_workspace_approvals",

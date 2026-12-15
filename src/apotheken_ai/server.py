@@ -34,6 +34,7 @@ from apotheken_ai.orchestrator.registry import AgentDefinition, list_agents, sav
 from apotheken_ai.orchestrator.workflows import (
     bootstrap_nextcloud_brain,
     document_new_agent_hook,
+    draft_website_news_article,
     inbox_watcher_loop,
     run_admin_doc_job,
     run_agent_chat,
@@ -122,9 +123,22 @@ class BearerAuthMiddleware:
         token = auth.removeprefix("Bearer ").strip()
         website_key = (settings.orchestrator_website_api_key or "").strip()
         if website_key and hmac.compare_digest(token, website_key):
-            if path not in ("/api/public/website-chat", "/api/public/website-chat/stream") or method != "POST":
+            if (
+                path
+                not in (
+                    "/api/public/website-chat",
+                    "/api/public/website-chat/stream",
+                    "/api/public/website-news/draft",
+                )
+                or method != "POST"
+            ):
                 resp = JSONResponse(
-                    {"detail": "Website public token is restricted to POST /api/public/website-chat"},
+                    {
+                        "detail": (
+                            "Website public token is restricted to POST /api/public/website-chat, "
+                            "/api/public/website-chat/stream, and /api/public/website-news/draft"
+                        )
+                    },
                     status_code=403,
                 )
                 await resp(scope, receive, send)
@@ -278,6 +292,11 @@ class WebsiteChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     history: list[WebsiteChatTurn] = Field(default_factory=list, max_length=12)
     location_slug: str = "wertingen"
+
+
+class WebsiteNewsDraftRequest(BaseModel):
+    topic_hint: str = Field(default="", max_length=300)
+    existing_titles: list[str] = Field(default_factory=list, max_length=50)
 
 
 @fastapi_app.get("/health")
@@ -513,6 +532,18 @@ async def api_public_website_kb_sync(
         force_rag_refresh=True,
         force_reindex_all=force_reindex_all,
     )
+
+
+@fastapi_app.post("/api/public/website-news/draft")
+async def api_public_website_news_draft(req: WebsiteNewsDraftRequest) -> dict[str, Any]:
+    try:
+        return await draft_website_news_article(
+            topic_hint=req.topic_hint,
+            existing_titles=req.existing_titles,
+        )
+    except Exception as exc:
+        logger.exception("Public website news drafting failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Website news drafting error") from exc
 
 
 for _mount_path, _sub_app in _mcp_apps.items():
