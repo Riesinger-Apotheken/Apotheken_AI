@@ -494,7 +494,7 @@ async def draft_website_news_article(
         max_tokens=2800,
         enable_thinking=False,
     )
-    raw_content = str(llm_resp.get("content") or "")
+    raw_content = str(llm_resp.get("text") or llm_resp.get("raw_text") or llm_resp.get("content") or "")
 
     parsed: dict[str, Any] | None = None
     try:
@@ -521,7 +521,9 @@ async def draft_website_news_article(
             max_tokens=2600,
             enable_thinking=False,
         )
-        repair_text = str(repair_resp.get("content") or "")
+        repair_text = str(
+            repair_resp.get("text") or repair_resp.get("raw_text") or repair_resp.get("content") or ""
+        )
         try:
             candidate = extract_json_block(repair_text)
             if isinstance(candidate, dict):

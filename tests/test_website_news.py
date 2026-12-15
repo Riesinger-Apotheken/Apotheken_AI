@@ -128,8 +128,8 @@ async def test_draft_website_news_article_uses_local_only_kb_and_pubmed() -> Non
     # First call returns malformed text to exercise the JSON repair path, second returns valid JSON
     fake_router.chat = AsyncMock(
         side_effect=[
-            {"content": "Hier ist leider kein sauberes JSON"},
-            {"content": json.dumps(llm_payload, ensure_ascii=False)},
+            {"text": "Hier ist leider kein sauberes JSON"},
+            {"text": json.dumps(llm_payload, ensure_ascii=False)},
         ]
     )
 
