@@ -300,6 +300,7 @@ async def test_content_pack_fallback_pipeline_and_website_auth_allowlist():
     )
     with (
         patch("apotheken_ai.server.get_settings", return_value=cfg),
+        patch("apotheken_ai.server.find_active_content_pack_job", return_value=None),
         patch("apotheken_ai.server.create_job") as mock_create,
         patch("apotheken_ai.server.run_content_pack_job", new_callable=AsyncMock),
     ):
