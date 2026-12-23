@@ -72,6 +72,8 @@ async def chat_validated_json(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     fallback_meta: dict[str, Any] | None = None,
+    fast: bool = False,
+    enable_thinking: bool | None = None,
 ) -> tuple[T, dict[str, Any]]:
     """Call router.chat, parse JSON, and validate against a strict Pydantic model (with 1 repair pass)."""
     reply = await router.chat(
@@ -81,6 +83,8 @@ async def chat_validated_json(
         temperature=temperature,
         max_tokens=max_tokens,
         response_format_json=True,
+        fast=fast,
+        enable_thinking=enable_thinking,
     )
 
     def _parse_and_validate(raw_text: str) -> T:
@@ -117,5 +121,7 @@ async def chat_validated_json(
             temperature=0.0,
             max_tokens=max_tokens,
             response_format_json=True,
+            fast=fast,
+            enable_thinking=enable_thinking,
         )
         return _parse_and_validate(repair_reply["text"]), repair_reply

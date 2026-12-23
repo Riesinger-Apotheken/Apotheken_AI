@@ -101,6 +101,20 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "ensure_content_scaffolds": {
+        "type": "function",
+        "function": {
+            "name": "ensure_content_scaffolds",
+            "description": "Legt fehlende Content-Scaffolds (Instagram, Facebook, Short, Schulung, Stimmprobe) in Nextcloud an.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "force": {"type": "boolean", "description": "Vorhandene Vorlagen überschreiben (Standard: false)"},
+                },
+                "required": [],
+            },
+        },
+    },
 }
 
 
@@ -112,6 +126,8 @@ def _build_agent_tools(mcp_tools: list[str], privacy: str) -> list[dict[str, Any
         names.extend(["nc_list_files", "nc_read_file_text", "nc_log_missing_knowledge"])
     if "mcp-admin-docs" in mcp_tools:
         names.append("list_existing_qms_templates")
+    if "mcp-content-studio" in mcp_tools:
+        names.append("ensure_content_scaffolds")
     if "mcp-research" in mcp_tools and privacy == "public_ok":
         names.append("search_medical_literature")
     return [_TOOL_SCHEMAS[n] for n in names if n in _TOOL_SCHEMAS]
@@ -248,6 +264,10 @@ async def run_agent_chat(
                     )
                 elif fn_name == "list_existing_qms_templates":
                     tool_out = await list_existing_qms_templates_impl()
+                elif fn_name == "ensure_content_scaffolds":
+                    from apotheken_ai.mcp_servers.mcp_content_studio import ensure_content_scaffolds_impl
+
+                    tool_out = await ensure_content_scaffolds_impl(force=bool(args.get("force", False)))
                 elif fn_name == "search_medical_literature" and privacy == "public_ok":
                     q = redact_accidental_pii(str(args.get("query") or message))
                     src = await gather_topic_sources(q)

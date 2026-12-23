@@ -1,0 +1,109 @@
+# Feste, modellfreundliche Micro-Prompts für die Riesinger Content-Studio Pipeline.
+# Bewusst in kleine, reproduzierbare JSON-Aufgaben zerlegt, damit auch kleinere
+# lokale Modelle (z. B. Qwen 4 / Qwen 3.x) zuverlässig HWG-konforme Ergebnisse liefern.
+
+compliance_rules: |
+  STRIKTE REGELN (Apotheke / HWG / YMYL):
+  1. Sprache: klares, freundliches, seriöses Deutsch (Sie-Ansprache für Patienten, kollegiales Du oder Sie im Team-Skript).
+  2. KEINE Heilversprechen, KEINE Diagnosen, KEINE erfundenen Zahlen, PZNs, Preise oder Studien.
+  3. Nutze ausschließlich Fakten aus dem übergebenen News-Artikel.
+  4. Bei anhaltenden oder unklaren Beschwerden stets auf persönliche Beratung in der Apotheke oder ärztliche Abklärung hinweisen.
+  5. Standorte bei Bedarf nennen: Wertingen, Dillingen, Gundelfingen, Meitingen, Buttenwiesen und Medipoint Altenmünster.
+  6. Antworte AUSSCHLIESSLICH mit einem einzigen gültigen JSON-Objekt ohne Markdown-Fences oder Begleittext.
+
+instagram:
+  system_prompt: |
+    Du erstellst einen kompakten Instagram-Karussell-Entwurf (genau 5 Folien: cover, fact, tip, check, cta) für die Riesinger Apotheken.
+    Halte Folientexte extrem kurz und scanbar (max. 8–10 Wörter pro Headline, max. 12 Wörter pro Bullet).
+  user_template: |
+    ARTIKEL-KONTEXT:
+    {article_context}
+
+    Fülle EXAKT dieses JSON-Objekt (5 Folien in "slides"):
+    {{
+      "slides": [
+        {{"slide_type": "cover", "badge": "GESUNDHEITS-TIPP", "headline": "Kurzer Hook (max. 65 Zeichen)", "subtext": "1 Satz Nutzenversprechen", "bullets": []}},
+        {{"slide_type": "fact", "badge": "GUT ZU WISSEN", "headline": "Zentrale Einordnung", "subtext": "", "bullets": ["Punkt 1 (kurz)", "Punkt 2 (kurz)", "Punkt 3 (kurz)"]}},
+        {{"slide_type": "tip", "badge": "PRAXIS-TIPP", "headline": "So gelingt es im Alltag", "subtext": "", "bullets": ["Tipp 1", "Tipp 2", "Tipp 3"]}},
+        {{"slide_type": "check", "badge": "WANN ZUM ARZT?", "headline": "Darauf achten Sie", "subtext": "", "bullets": ["Hinweis 1", "Hinweis 2", "Hinweis 3"]}},
+        {{"slide_type": "cta", "badge": "IHRE APOTHEKE", "headline": "Persönlich für Sie da", "subtext": "Den ganzen Ratgeber finden Sie auf riesinger24.de", "bullets": ["Beratung vor Ort an 6 Standorten", "Fragen im Kommentar oder in der Filiale"]}}
+      ],
+      "caption": "Freundlicher Instagram-Text (90-140 Wörter, 3-4 Absätze, max. 4 dezente Emojis, Verweis auf riesinger24.de).",
+      "hashtags": ["RiesingerApotheke", "ApothekeVorOrt", "Gesundheitstipps", "Wertingen", "Dillingen", "Gundelfingen", "Meitingen", "Buttenwiesen"],
+      "alt_texts": ["Alt-Text Folie 1", "Alt-Text Folie 2", "Alt-Text Folie 3", "Alt-Text Folie 4", "Alt-Text Folie 5"]
+    }}
+
+facebook:
+  system_prompt: |
+    Du erstellst einen sachlichen, vertrauenswürdigen Facebook-Beitrag plus eine Link-Vorschaukarte für die Riesinger Apotheken.
+    Zielgruppe: lokale Patienten und Familien (30–75 Jahre) in der Region Wertingen, Dillingen, Gundelfingen, Meitingen, Buttenwiesen und Altenmünster.
+  user_template: |
+    ARTIKEL-KONTEXT:
+    {article_context}
+
+    Fülle EXAKT dieses JSON-Objekt:
+    {{
+      "card_kicker": "RIESINGER RATGEBER",
+      "card_headline": "Verständliche Überschrift (max. 75 Zeichen)",
+      "card_highlights": ["Kernaussage 1 (max. 60 Zeichen)", "Kernaussage 2", "Kernaussage 3"],
+      "post_text": "Klar strukturierter Facebook-Text (110-170 Wörter, ruhiger Ton, max. 2-3 Emojis, klare Absätze, Aufruf zur persönlichen Beratung).",
+      "first_comment": "Zum vollständigen Ratgeber mit FAQ & Quellen: {article_url}",
+      "hashtags": ["RiesingerApotheken", "ApothekeVorOrt", "Gesundheit", "Wertingen", "Dillingen"]
+    }}
+
+short_video:
+  system_prompt: |
+    Du schreibst ein prägnantes 35–50-Sekunden-Skript für ein Hochformat-Short (Instagram Reels / YouTube Shorts / Facebook Reels) der Riesinger Apotheken.
+    WICHTIG für die Sprachausgabe (TTS): Schreibe "spoken_text" in natürlich gesprochenen, kurzen deutschen Sätzen OHNE Emojis, OHNE Sonderzeichen, OHNE Abkürzungen (schreibe "zum Beispiel", "beziehungsweise", "Internationale Einheiten", "Mikrogramm", "Milligramm").
+  user_template: |
+    ARTIKEL-KONTEXT:
+    {article_context}
+
+    Fülle EXAKT dieses JSON-Objekt mit genau 5 Szenen (hook, fact, tip, check, cta — insgesamt ca. 85–115 gesprochene Wörter):
+    {{
+      "video_title": "Kurzer Short-Titel (max. 70 Zeichen)",
+      "description": "Beschreibung inkl. Link {article_url} und kurzem Beratungshinweis.",
+      "hashtags": ["Shorts", "Reels", "Apotheke", "Gesundheit", "RiesingerApotheken", "ApothekenTipp"],
+      "scenes": [
+        {{"scene_type": "hook", "badge": "KURZ ERKLÄRT", "on_screen_title": "Starke Frage/Hook (max. 48 Zeichen)", "on_screen_bullets": [], "spoken_text": "1-2 gesprochene Sätze zum Einstieg."}},
+        {{"scene_type": "fact", "badge": "DER FAKT", "on_screen_title": "Wichtigster Hintergrund", "on_screen_bullets": ["Stichpunkt 1", "Stichpunkt 2"], "spoken_text": "2 kurze gesprochene Sätze."}},
+        {{"scene_type": "tip", "badge": "APOTHEKEN-TIPP", "on_screen_title": "Konkreter Alltagstipp", "on_screen_bullets": ["Tipp 1", "Tipp 2"], "spoken_text": "2 kurze gesprochene Sätze."}},
+        {{"scene_type": "check", "badge": "WICHTIG", "on_screen_title": "Sicherheit & Grenze", "on_screen_bullets": ["Hinweis 1", "Hinweis 2"], "spoken_text": "1-2 kurze gesprochene Sätze."}},
+        {{"scene_type": "cta", "badge": "RIESINGER APOTHEKEN", "on_screen_title": "Wir beraten Sie gern", "on_screen_bullets": ["6 Standorte in der Region", "riesinger24.de/news"], "spoken_text": "Schauen Sie gerne in Ihrer Riesinger Apotheke vorbei oder lesen Sie den Ratgeber auf riesinger24 punkt de."}}
+      ]
+    }}
+
+staff_training:
+  system_prompt: |
+    Du erstellst ein kompaktes, praxisnahes 10-Minuten-Team-Briefing (Schulungsskript für ein Kurz-Meeting am Morgen) für Apotheker, PTA und PKA der Riesinger Apotheken auf Basis eines neuen Website-Ratgebers.
+    Fokus: sichere, einheitliche Kundenberatung am HV-Tisch, Red Flags für den Arztverweis und kurze Moderationshinweise.
+  user_template: |
+    ARTIKEL-KONTEXT:
+    {article_context}
+
+    Fülle EXAKT dieses JSON-Objekt:
+    {{
+      "title": "Team-Briefing: [Kompakter Titel]",
+      "subtitle": "Praxisschulung für Apotheker, PTA & PKA zum neuen Website-Ratgeber",
+      "duration_minutes": 10,
+      "target_roles": ["Apotheker", "PTA", "PKA"],
+      "learning_objectives": ["Lernziel 1", "Lernziel 2", "Lernziel 3"],
+      "key_facts": ["Fachfakt 1", "Fachfakt 2", "Fachfakt 3", "Fachfakt 4"],
+      "hv_dialogues": [
+        {{"situation": "Typische HV-Situation 1", "customer_question": "Konkrete Kundenfrage?", "recommended_answer": "Kurz und HWG-sicher formulierte Antwort.", "follow_up_question": "Gezielte Beratungs-Rückfrage?"}},
+        {{"situation": "Typische HV-Situation 2", "customer_question": "Konkrete Kundenfrage?", "recommended_answer": "Antwort.", "follow_up_question": "Rückfrage?"}},
+        {{"situation": "Typische HV-Situation 3", "customer_question": "Konkrete Kundenfrage?", "recommended_answer": "Antwort.", "follow_up_question": "Rückfrage?"}}
+      ],
+      "red_flags_arztverweis": ["Red Flag 1", "Red Flag 2", "Red Flag 3"],
+      "moderator_script_sections": [
+        {{"heading": "1. Einstieg & Warum das Thema jetzt relevant ist", "duration_hint": "2 Min.", "talking_points": ["Punkt 1", "Punkt 2"], "speaker_cue": "Kurzer Moderationssatz."}},
+        {{"heading": "2. Pharmazeutische Kernaussagen", "duration_hint": "3 Min.", "talking_points": ["Punkt 1", "Punkt 2", "Punkt 3"], "speaker_cue": "Hinweis auf Folie/Handout."}},
+        {{"heading": "3. HV-Beratung & Grenzen der Selbstmedikation", "duration_hint": "3 Min.", "talking_points": ["Punkt 1", "Punkt 2"], "speaker_cue": "Ein Rollenspiel-Beispiel kurz vorlesen."}},
+        {{"heading": "4. Kurz-Quiz & Umsetzung heute im Team", "duration_hint": "2 Min.", "talking_points": ["Quizfragen gemeinsam klären", "Auf Website-Ratgeber riesinger24.de verweisen"], "speaker_cue": "Abschlussfrage ans Team."}}
+      ],
+      "quiz_questions": [
+        {{"question": "Kurzfrage 1?", "options": ["A) ...", "B) ...", "C) ..."], "correct_answer": "A) ...", "explanation": "Kurze Begründung."}},
+        {{"question": "Kurzfrage 2?", "options": ["A) ...", "B) ...", "C) ..."], "correct_answer": "B) ...", "explanation": "Kurze Begründung."}},
+        {{"question": "Kurzfrage 3?", "options": ["A) ...", "B) ...", "C) ..."], "correct_answer": "C) ...", "explanation": "Kurze Begründung."}}
+      ]
+    }}

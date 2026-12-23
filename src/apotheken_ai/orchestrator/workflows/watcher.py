@@ -78,6 +78,7 @@ async def process_workspace_approvals(nc: NextcloudClient) -> None:
         "KI-Workspace/01_KI-Review-Staging/SOP-Entwuerfe",
         "KI-Workspace/01_KI-Review-Staging/Praesentationen",
         "KI-Workspace/01_KI-Review-Staging/Admin-Dokumente",
+        "KI-Workspace/01_KI-Review-Staging/Content-Pakete",
     )
     for sdir in staging_dirs:
         try:
@@ -292,9 +293,21 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
         logger.debug("Workspace mkcol_p approval dir: %s", exc)
 
     from apotheken_ai.config import get_settings
+    from apotheken_ai.mcp_servers.mcp_content_studio import ensure_content_scaffolds_impl
     from apotheken_ai.orchestrator.workflows.website_bot import sync_website_public_kb
 
-    website_root = get_settings().website_kb_nc_path.strip().strip("/")
+    cfg = get_settings()
+    for studio_dir in (cfg.content_packs_nc_dir, cfg.content_scaffolds_nc_path, cfg.voice_sample_nc_path):
+        try:
+            await nc.mkcol_p(studio_dir)
+        except Exception as exc:
+            logger.debug("Workspace mkcol_p content studio dir %s: %s", studio_dir, exc)
+    try:
+        await ensure_content_scaffolds_impl(force=False)
+    except Exception as exc:
+        logger.debug("Content scaffold bootstrap skipped: %s", exc)
+
+    website_root = cfg.website_kb_nc_path.strip().strip("/")
     for sub in (
         f"{website_root}/01_Eigenmarken-und-PharmaWiki",
         f"{website_root}/02_Fortbildungen-Freigegeben",

@@ -22,6 +22,7 @@ from apotheken_ai.mcp_servers.mcp_brain_rag import (
     ensure_collection,
     mcp as mcp_brain_rag,
 )
+from apotheken_ai.mcp_servers.mcp_content_studio import mcp as mcp_content_studio
 from apotheken_ai.mcp_servers.mcp_nextcloud import mcp as mcp_nextcloud
 from apotheken_ai.mcp_servers.mcp_presentations import mcp as mcp_presentations
 from apotheken_ai.orchestrator.jobs import (
@@ -38,6 +39,7 @@ from apotheken_ai.orchestrator.workflows import (
     inbox_watcher_loop,
     run_admin_doc_job,
     run_agent_chat,
+    run_content_pack_job,
     run_hr_doc_job,
     run_presentation_job,
     run_scribe_job,
@@ -129,6 +131,7 @@ class BearerAuthMiddleware:
                     "/api/public/website-chat",
                     "/api/public/website-chat/stream",
                     "/api/public/website-news/draft",
+                    "/api/public/website-news/content-pack",
                 )
                 or method != "POST"
             ):
@@ -136,7 +139,8 @@ class BearerAuthMiddleware:
                     {
                         "detail": (
                             "Website public token is restricted to POST /api/public/website-chat, "
-                            "/api/public/website-chat/stream, and /api/public/website-news/draft"
+                            "/api/public/website-chat/stream, /api/public/website-news/draft, "
+                            "and /api/public/website-news/content-pack"
                         )
                     },
                     status_code=403,
@@ -171,7 +175,7 @@ _mcp_security = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
     allowed_hosts=["127.0.0.1:*", "localhost:*", "10.0.30.10:*", "pve-agent:*"],
 )
-_mcp_servers = (mcp_nextcloud, mcp_brain_rag, mcp_presentations, mcp_admin_docs)
+_mcp_servers = (mcp_nextcloud, mcp_brain_rag, mcp_presentations, mcp_admin_docs, mcp_content_studio)
 _mcp_apps = {
     "/mcp/nextcloud": mcp_nextcloud.streamable_http_app(
         stateless_http=True, transport_security=_mcp_security
@@ -183,6 +187,9 @@ _mcp_apps = {
         stateless_http=True, transport_security=_mcp_security
     ),
     "/mcp/admin-docs": mcp_admin_docs.streamable_http_app(
+        stateless_http=True, transport_security=_mcp_security
+    ),
+    "/mcp/content-studio": mcp_content_studio.streamable_http_app(
         stateless_http=True, transport_security=_mcp_security
     ),
 }
@@ -299,6 +306,23 @@ class WebsiteNewsDraftRequest(BaseModel):
     existing_titles: list[str] = Field(default_factory=list, max_length=50)
 
 
+class WebsiteNewsContentPackRequest(BaseModel):
+    slug: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=3, max_length=200)
+    category: str = "Gesundheit & Vorsorge"
+    summary: str = ""
+    meta_description: str = ""
+    key_takeaways: list[str] = Field(default_factory=list, max_length=10)
+    body_markdown: str = ""
+    faq_items: list[dict[str, str]] = Field(default_factory=list, max_length=10)
+    sources: list[dict[str, str]] = Field(default_factory=list, max_length=10)
+    keywords: str = ""
+    product_pzns: list[str] = Field(default_factory=list, max_length=10)
+    article_url: str = ""
+    status: str = "Draft"
+    trigger_source: str = "manual"
+
+
 @fastapi_app.get("/health")
 async def health() -> dict[str, Any]:
     router = get_router()
@@ -408,60 +432,17 @@ async def api_get_job(job_id: str) -> dict[str, Any]:
         job = load_job(job_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@fastapi_app.post("/api/public/website-chat")
-async def api_public_website_chat(req: WebsiteChatRequest) -> dict[str, Any]:
-    try:
-        return await run_website_pharmacist_chat(
-            req.message,
-            history=[t.model_dump() for t in req.history],
-            location_slug=req.location_slug,
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Public website chat failed: %s", exc)
-        raise HTTPException(status_code=500, detail="Website chat error") from exc
-
-
-@fastapi_app.post("/api/public/website-chat/stream")
-async def api_public_website_chat_stream(req: WebsiteChatRequest) -> StreamingResponse:
-    async def event_generator():
-        try:
-            async for event in stream_website_pharmacist_chat(
-                req.message,
-                history=[t.model_dump() for t in req.history],
-                location_slug=req.location_slug,
-            ):
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-        except Exception as exc:
-            logger.exception("Public website chat stream failed: %s", exc)
-            err_event = {"type": "error", "detail": "Website chat stream error"}
-            yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-@fastapi_app.post("/api/public/website-kb/sync")
-async def api_public_website_kb_sync(
-    request: Request,
-    force_reindex_all: bool = False,
-) -> dict[str, Any]:
-    trusted_roles = getattr(request.state, "trusted_roles", [])
-    if "Mitarbeiter" not in trusted_roles:
-        raise HTTPException(status_code=403, detail="Admin/Staff token required")
-    return await sync_website_public_kb(
-        force_rag_refresh=True,
-        force_reindex_all=force_reindex_all,
-    )
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
     return job.model_dump()
+
+
+@fastapi_app.post("/api/jobs/content-pack")
+async def api_start_content_pack_job(req: WebsiteNewsContentPackRequest) -> dict[str, Any]:
+    raw_payload = req.model_dump()
+    job = create_job("content_pack", dict(raw_payload))
+    asyncio.create_task(run_content_pack_job(job, raw_params=raw_payload))
+    return {"job_id": job.job_id, "status": job.status}
 
 
 @fastapi_app.post("/api/chat")
@@ -544,6 +525,14 @@ async def api_public_website_news_draft(req: WebsiteNewsDraftRequest) -> dict[st
     except Exception as exc:
         logger.exception("Public website news drafting failed: %s", exc)
         raise HTTPException(status_code=500, detail="Website news drafting error") from exc
+
+
+@fastapi_app.post("/api/public/website-news/content-pack")
+async def api_public_website_news_content_pack(req: WebsiteNewsContentPackRequest) -> dict[str, Any]:
+    raw_payload = req.model_dump()
+    job = create_job("content_pack", dict(raw_payload))
+    asyncio.create_task(run_content_pack_job(job, raw_params=raw_payload))
+    return {"job_id": job.job_id, "status": job.status}
 
 
 for _mount_path, _sub_app in _mcp_apps.items():

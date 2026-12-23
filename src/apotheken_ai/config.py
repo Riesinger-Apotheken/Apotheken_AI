@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     lemonade_embed_dim: int = 768
     lemonade_rerank_model: str = "bge-reranker-v2-m3-GGUF"
     lemonade_whisper_model: str = "Whisper-Large-v3-Turbo"
+    lemonade_tts_model: str = "OpenMOSS-TTS"
+    lemonade_tts_fallback_model: str = "kokoro-german"
 
     # Google Gemini (primary + automatic model cascade)
     gemini_api_key: str = ""
@@ -43,6 +45,9 @@ class Settings(BaseSettings):
     website_qdrant_collection: str = "riesinger_website_public"
     website_kb_nc_path: str = "KI-Workspace/20_Website-Bot-Wissen"
     website_rag_context_url: str = "https://riesinger24.de/api/rag/rag-context.md"
+    content_scaffolds_nc_path: str = "KI-Workspace/02_Master-Vorlagen/Content-Scaffolds"
+    voice_sample_nc_path: str = "KI-Workspace/02_Master-Vorlagen/Stimmprobe"
+    content_packs_nc_dir: str = "KI-Workspace/01_KI-Review-Staging/Content-Pakete"
 
     # Orchestrator auth, concurrency & job retention
     orchestrator_api_key: str = ""

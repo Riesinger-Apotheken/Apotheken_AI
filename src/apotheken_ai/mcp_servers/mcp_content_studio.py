@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from apotheken_ai.clients.pool import get_router, get_staff_nc
+from apotheken_ai.config import get_settings
+from apotheken_ai.mcp_servers.mcp_nextcloud import slugify
+from apotheken_ai.orchestrator.workflows.content_pack_schemas import (
+    FacebookPackSpec,
+    InstagramPackSpec,
+    NewsArticleInput,
+    ShortVideoSpec,
+    StaffTrainingScriptSpec,
+)
+from apotheken_ai.templates.master_pptx import MASTER_TEMPLATE_PATH, ensure_master_template
+from apotheken_ai.templates.social_scaffolds import (
+    compose_short_video,
+    ensure_content_scaffolds_in_nextcloud,
+    fetch_brand_assets,
+    fetch_voice_reference_wav_b64,
+    render_facebook_card_png,
+    render_facebook_post_markdown,
+    render_instagram_carousel_pngs,
+    render_instagram_post_markdown,
+    render_short_scene_pngs,
+    render_short_script_markdown,
+    render_staff_training_docx,
+    render_staff_training_markdown,
+    render_staff_training_pptx,
+)
+
+logger = logging.getLogger(__name__)
+mcp = MCPServer("mcp-content-studio")
+
+DEFAULT_VOICE_DESIGN_DESC = (
+    "A warm, clear, trustworthy German male pharmacist voice with calm natural pacing and crisp articulation"
+)
+
+
+def _pack_base_dir(article: NewsArticleInput, target_dir: str = "") -> str:
+    if target_dir.strip():
+        return target_dir.strip().strip("/")
+    cfg = get_settings()
+    date_prefix = dt.date.today().isoformat()
+    clean_slug = slugify(article.slug or article.title)
+    return f"{cfg.content_packs_nc_dir.strip('/')}/{date_prefix}_{clean_slug}"
+
+
+async def ensure_content_scaffolds_impl(force: bool = False) -> dict[str, Any]:
+    cfg = get_settings()
+    nc = get_staff_nc()
+    return await ensure_content_scaffolds_in_nextcloud(
+        nc,
+        cfg.content_scaffolds_nc_path,
+        cfg.voice_sample_nc_path,
+        force=force,
+    )
+
+
+async def render_instagram_carousel_impl(
+    article: NewsArticleInput,
+    spec: InstagramPackSpec,
+    *,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    nc = get_staff_nc()
+    base = _pack_base_dir(article, target_dir)
+    logo_bytes, bg_bytes = await fetch_brand_assets(nc)
+    pngs = await asyncio.to_thread(
+        render_instagram_carousel_pngs,
+        spec,
+        logo_bytes=logo_bytes,
+        bg_bytes=bg_bytes,
+    )
+    uploaded: list[str] = []
+    slide_names: list[str] = []
+    for fname, data in pngs:
+        path = f"{base}/{fname}"
+        await nc.upload_bytes(path, data, content_type="image/png")
+        uploaded.append(path)
+        slide_names.append(fname)
+
+    md_text = render_instagram_post_markdown(article, spec, slide_names)
+    md_path = f"{base}/instagram_post.md"
+    await nc.upload_markdown(md_path, md_text)
+    uploaded.append(md_path)
+    return {"base_dir": base, "slides": slide_names, "markdown_path": md_path, "files": uploaded}
+
+
+async def render_facebook_post_impl(
+    article: NewsArticleInput,
+    spec: FacebookPackSpec,
+    *,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    nc = get_staff_nc()
+    base = _pack_base_dir(article, target_dir)
+    logo_bytes, bg_bytes = await fetch_brand_assets(nc)
+    card_bytes = await asyncio.to_thread(
+        render_facebook_card_png,
+        spec,
+        logo_bytes=logo_bytes,
+        bg_bytes=bg_bytes,
+    )
+    card_path = f"{base}/facebook_card.png"
+    await nc.upload_bytes(card_path, card_bytes, content_type="image/png")
+    md_path = f"{base}/facebook_post.md"
+    await nc.upload_markdown(md_path, render_facebook_post_markdown(article, spec))
+    return {"base_dir": base, "card_path": card_path, "markdown_path": md_path, "files": [card_path, md_path]}
+
+
+async def render_short_video_impl(
+    article: NewsArticleInput,
+    spec: ShortVideoSpec,
+    *,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    cfg = get_settings()
+    nc = get_staff_nc()
+    router = get_router()
+    base = _pack_base_dir(article, target_dir)
+
+    logo_bytes, bg_bytes = await fetch_brand_assets(nc)
+    scene_pngs = await asyncio.to_thread(
+        render_short_scene_pngs,
+        spec,
+        logo_bytes=logo_bytes,
+        bg_bytes=bg_bytes,
+    )
+
+    ref_wav_b64, sample_path = await fetch_voice_reference_wav_b64(nc, cfg.voice_sample_nc_path)
+    voice_mode = f"cloned ({sample_path})" if ref_wav_b64 else "voice_design (default)"
+    tts_model_used = ""
+    scene_wavs: list[bytes | None] = []
+
+    for idx, scene in enumerate(spec.scenes, start=1):
+        try:
+            wav_bytes, used_model = await router.synthesize_speech(
+                scene.spoken_text,
+                reference_wav_b64=ref_wav_b64,
+                voice_design_description=DEFAULT_VOICE_DESIGN_DESC,
+            )
+            scene_wavs.append(wav_bytes)
+            tts_model_used = used_model
+            if used_model != cfg.lemonade_tts_model:
+                voice_mode = f"fallback ({used_model})"
+        except Exception as exc:
+            logger.warning("Short scene %d TTS failed (%s); using silent segment.", idx, exc)
+            scene_wavs.append(None)
+
+    composed = await asyncio.to_thread(compose_short_video, scene_pngs, scene_wavs, spec.scenes)
+
+    uploaded: list[str] = []
+    mp4_path = f"{base}/short_video.mp4"
+    wav_path = f"{base}/short_voiceover.wav"
+    srt_path = f"{base}/short_subtitles.srt"
+    md_path = f"{base}/short_skript.md"
+    await nc.upload_bytes(mp4_path, composed["mp4_bytes"], content_type="video/mp4")
+    await nc.upload_bytes(wav_path, composed["voiceover_bytes"], content_type="audio/wav")
+    await nc.upload_markdown(srt_path, composed["srt_text"])
+    await nc.upload_markdown(
+        md_path,
+        render_short_script_markdown(
+            article,
+            spec,
+            tts_model=tts_model_used or "silent-fallback",
+            voice_mode=voice_mode,
+            duration_seconds=composed["duration_seconds"],
+            scene_durations=composed["scene_durations"],
+        ),
+    )
+    uploaded.extend([mp4_path, wav_path, srt_path, md_path])
+
+    for fname, pbytes in scene_pngs:
+        sp = f"{base}/{fname}"
+        await nc.upload_bytes(sp, pbytes, content_type="image/png")
+        uploaded.append(sp)
+
+    return {
+        "base_dir": base,
+        "video_path": mp4_path,
+        "voiceover_path": wav_path,
+        "srt_path": srt_path,
+        "script_path": md_path,
+        "duration_seconds": composed["duration_seconds"],
+        "has_audio": composed["has_audio"],
+        "tts_model": tts_model_used or "silent-fallback",
+        "voice_mode": voice_mode,
+        "files": uploaded,
+    }
+
+
+async def render_staff_training_pack_impl(
+    article: NewsArticleInput,
+    spec: StaffTrainingScriptSpec,
+    *,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    nc = get_staff_nc()
+    base = _pack_base_dir(article, target_dir)
+    logo_bytes, _ = await fetch_brand_assets(nc)
+    await ensure_master_template(nc)
+    master_bytes: bytes | None = None
+    try:
+        master_bytes = await nc.download_bytes(MASTER_TEMPLATE_PATH)
+    except Exception:
+        master_bytes = None
+
+    md_text = render_staff_training_markdown(article, spec)
+    docx_bytes = await asyncio.to_thread(render_staff_training_docx, article, spec, logo_bytes)
+    pptx_bytes = await asyncio.to_thread(
+        render_staff_training_pptx,
+        article,
+        spec,
+        logo_bytes=logo_bytes,
+        master_template_bytes=master_bytes,
+    )
+
+    md_path = f"{base}/mitarbeiter_schulung_skript.md"
+    docx_path = f"{base}/mitarbeiter_schulung_handout.docx"
+    pptx_path = f"{base}/mitarbeiter_schulung_folien.pptx"
+    await nc.upload_markdown(md_path, md_text)
+    await nc.upload_bytes(
+        docx_path,
+        docx_bytes,
+        content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    await nc.upload_bytes(
+        pptx_path,
+        pptx_bytes,
+        content_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    )
+    return {
+        "base_dir": base,
+        "script_path": md_path,
+        "handout_path": docx_path,
+        "slides_path": pptx_path,
+        "files": [md_path, docx_path, pptx_path],
+    }
+
+
+@mcp.tool()
+async def ensure_content_scaffolds(force: bool = False) -> dict[str, Any]:
+    """Bootstrap deterministic social, video, training, and voice-sample scaffolds into Nextcloud."""
+    return await ensure_content_scaffolds_impl(force=force)
+
+
+@mcp.tool()
+async def render_instagram_carousel(
+    article_json: str,
+    spec_json: str,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    """Render 1080x1350 branded Instagram carousel PNGs + caption Markdown into Nextcloud."""
+    article = NewsArticleInput.model_validate(json.loads(article_json))
+    spec = InstagramPackSpec.model_validate(json.loads(spec_json))
+    return await render_instagram_carousel_impl(article, spec, target_dir=target_dir)
+
+
+@mcp.tool()
+async def render_facebook_post(
+    article_json: str,
+    spec_json: str,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    """Render 1200x630 branded Facebook link card PNG + post Markdown into Nextcloud."""
+    article = NewsArticleInput.model_validate(json.loads(article_json))
+    spec = FacebookPackSpec.model_validate(json.loads(spec_json))
+    return await render_facebook_post_impl(article, spec, target_dir=target_dir)
+
+
+@mcp.tool()
+async def render_short_video(
+    article_json: str,
+    spec_json: str,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    """Render 1080x1920 vertical Short MP4 with Lemonade TTS (or voice clone) and burned subtitles."""
+    article = NewsArticleInput.model_validate(json.loads(article_json))
+    spec = ShortVideoSpec.model_validate(json.loads(spec_json))
+    return await render_short_video_impl(article, spec, target_dir=target_dir)
+
+
+@mcp.tool()
+async def render_staff_training_pack(
+    article_json: str,
+    spec_json: str,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    """Render internal staff training script (.md), handout (.docx), and briefing deck (.pptx)."""
+    article = NewsArticleInput.model_validate(json.loads(article_json))
+    spec = StaffTrainingScriptSpec.model_validate(json.loads(spec_json))
+    return await render_staff_training_pack_impl(article, spec, target_dir=target_dir)
+
+
+@mcp.tool()
+async def generate_article_content_pack(article_json: str) -> dict[str, Any]:
+    """Generate the full Instagram, Facebook, Short-Video, and Staff-Training pack from a news article."""
+    from apotheken_ai.orchestrator.workflows.content_pack import generate_content_pack_for_article
+
+    article = NewsArticleInput.model_validate(json.loads(article_json))
+    return await generate_content_pack_for_article(article)

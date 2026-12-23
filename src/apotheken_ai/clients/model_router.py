@@ -17,7 +17,45 @@ from apotheken_ai.privacy import redact_accidental_pii
 logger = logging.getLogger(__name__)
 
 THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_URL_RE = re.compile(r"https?://\S+")
 _GEMINI_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def normalize_german_tts_text(text: str) -> str:
+    """Clean Markdown/URLs and expand common German pharmacy abbreviations for natural TTS."""
+    s = (text or "").replace("\r\n", "\n")
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _URL_RE.sub("", s)
+    s = re.sub(r"[*_`#>~|]", "", s)
+    replacements = [
+        (r"\bz\.\s*B\.", "zum Beispiel"),
+        (r"\bbzw\.", "beziehungsweise"),
+        (r"\bca\.", "circa"),
+        (r"\bu\.\s*a\.", "unter anderem"),
+        (r"\bd\.\s*h\.", "das heißt"),
+        (r"\bggf\.", "gegebenenfalls"),
+        (r"\bincl\.|\binkl\.", "inklusive"),
+        (r"\bmax\.", "maximal"),
+        (r"\bmin\.", "mindestens"),
+        (r"\bNr\.", "Nummer"),
+        (r"\bI\.\s*E\.", "Internationale Einheiten"),
+        (r"\beGK\b", "elektronische Gesundheitskarte"),
+        (r"\bPZN\b", "Pharmazentralnummer"),
+        (r"\bOTC\b", "rezeptfreie Arzneimittel"),
+        (r"\bHV\b", "Handverkauf"),
+        (r"\bFAQ\b", "häufige Fragen"),
+        (r"µg", " Mikrogramm"),
+        (r"μg", " Mikrogramm"),
+        (r"\bmg\b", "Milligramm"),
+        (r"\bml\b", "Milliliter"),
+        (r"%", " Prozent"),
+        (r"&", " und "),
+    ]
+    for pat, repl in replacements:
+        s = re.sub(pat, repl, s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def strip_thinking(text: str) -> str:
@@ -588,3 +626,76 @@ class ModelRouter:
             language="de",
         )
         return getattr(resp, "text", str(resp))
+
+    async def synthesize_speech(
+        self,
+        text: str,
+        *,
+        reference_wav_b64: str | None = None,
+        voice_design_description: str = "",
+        model: str | None = None,
+        speed: float = 1.0,
+    ) -> tuple[bytes, str]:
+        """Synthesize German WAV audio via Lemonade OpenMOSS-TTS (with voice cloning) or kokoro-german fallback."""
+        clean_text = normalize_german_tts_text(text)
+        if not clean_text:
+            raise ValueError("TTS input text is empty after normalization.")
+
+        lemonade_root = self.settings.lemonade_base_url.rstrip("/").removesuffix("/v1")
+        speech_url = f"{lemonade_root}/api/v1/audio/speech"
+        headers = {
+            "Authorization": f"Bearer {self.settings.lemonade_api_key}",
+            "Content-Type": "application/json",
+        }
+        client = self._get_http()
+        primary_model = model or self.settings.lemonade_tts_model
+        fallback_model = self.settings.lemonade_tts_fallback_model
+
+        attempts: list[tuple[str, dict[str, Any]]] = []
+        primary_payload: dict[str, Any] = {
+            "model": primary_model,
+            "input": clean_text,
+            "response_format": "wav",
+            "speed": max(0.75, min(1.3, float(speed))),
+        }
+        if reference_wav_b64:
+            primary_payload["reference_wav_b64"] = reference_wav_b64
+        elif voice_design_description.strip():
+            primary_payload["voice_design_description"] = voice_design_description.strip()
+        attempts.append((primary_model, primary_payload))
+
+        if fallback_model and fallback_model != primary_model:
+            attempts.append(
+                (
+                    fallback_model,
+                    {
+                        "model": fallback_model,
+                        "input": clean_text,
+                        "voice": "martin" if "german" in fallback_model.lower() else "shimmer",
+                        "response_format": "wav",
+                        "speed": max(0.75, min(1.3, float(speed))),
+                    },
+                )
+            )
+
+        last_err: Exception | None = None
+        for mod_name, payload in attempts:
+            try:
+                resp = await client.post(
+                    speech_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=180.0,
+                )
+                if resp.status_code == 200 and len(resp.content) > 1000:
+                    return resp.content, mod_name
+                last_err = RuntimeError(
+                    f"TTS '{mod_name}' returned HTTP {resp.status_code} ({len(resp.content)} bytes): "
+                    f"{resp.text[:240]}"
+                )
+                logger.warning("%s", last_err)
+            except Exception as exc:
+                last_err = exc
+                logger.warning("TTS '%s' failed: %s", mod_name, exc)
+
+        raise RuntimeError(f"All Lemonade TTS models failed: {last_err}")

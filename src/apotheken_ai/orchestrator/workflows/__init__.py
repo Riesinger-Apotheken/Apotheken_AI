@@ -3,6 +3,10 @@ from __future__ import annotations
 from apotheken_ai.orchestrator.registry import list_agents
 from apotheken_ai.orchestrator.workflows.admin_docs import run_admin_doc_job
 from apotheken_ai.orchestrator.workflows.chat import run_agent_chat
+from apotheken_ai.orchestrator.workflows.content_pack import (
+    generate_content_pack_for_article,
+    run_content_pack_job,
+)
 from apotheken_ai.orchestrator.workflows.hr import (
     _scrub_names,
     run_hr_doc_job,
@@ -38,11 +42,13 @@ __all__ = [
     "bootstrap_nextcloud_brain",
     "document_new_agent_hook",
     "draft_website_news_article",
+    "generate_content_pack_for_article",
     "get_registered_agent_ids",
     "inbox_watcher_loop",
     "process_workspace_approvals",
     "run_admin_doc_job",
     "run_agent_chat",
+    "run_content_pack_job",
     "run_hr_doc_job",
     "run_personal_inbox_job",
     "run_presentation_job",
