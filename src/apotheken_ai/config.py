@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     lemonade_base_url: str = "http://10.0.20.10:13305/v1"
     lemonade_api_key: str = "lemonade"
     lemonade_chat_model: str = "Qwen3.8-27B-GGUF-Q4_K_M"
-    lemonade_fast_model: str = "Qwen3.6-35B-A3B-MTP-GGUF"
+    lemonade_fast_model: str = "Qwen4-35B-A3B-GGUF"
     lemonade_embed_model: str = "nomic-embed-text-v2-moe-GGUF"
     lemonade_embed_dim: int = 768
     lemonade_rerank_model: str = "bge-reranker-v2-m3-GGUF"
