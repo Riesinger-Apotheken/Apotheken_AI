@@ -201,14 +201,19 @@ async def render_short_video_impl(
                     "fallback_png_b64": base64.b64encode(png_bytes).decode("ascii"),
                 }
             )
-        composed = await media_renderer.render_hyperframes_short(
-            title=spec.video_title or article.title,
-            scenes=hf_scenes,
-            logo_bytes=logo_bytes,
-            bg_bytes=bg_bytes,
-            fps=30,
-        )
-        renderer_used = str(composed.get("renderer") or "hyperframes")
+        try:
+            composed = await media_renderer.render_hyperframes_short(
+                title=spec.video_title or article.title,
+                scenes=hf_scenes,
+                logo_bytes=logo_bytes,
+                bg_bytes=bg_bytes,
+                fps=30,
+            )
+            renderer_used = str(composed.get("renderer") or "hyperframes")
+        except Exception as exc:
+            logger.warning("Remote HyperFrames renderer failed (%s); falling back to local ffmpeg.", exc)
+            composed = await asyncio.to_thread(compose_short_video, scene_pngs, scene_wavs, spec.scenes)
+            renderer_used = "local-ffmpeg-fallback"
     else:
         composed = await asyncio.to_thread(compose_short_video, scene_pngs, scene_wavs, spec.scenes)
 

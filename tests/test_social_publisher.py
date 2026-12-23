@@ -240,6 +240,62 @@ async def test_media_renderer_client_parses_response():
     assert res["duration_seconds"] == 14.2
 
 
+@pytest.mark.anyio
+async def test_render_short_video_falls_back_locally_when_remote_times_out():
+    import httpx
+    from apotheken_ai.mcp_servers.mcp_content_studio import render_short_video_impl
+    from apotheken_ai.orchestrator.workflows.content_pack_schemas import (
+        NewsArticleInput,
+        ShortScene,
+        ShortVideoSpec,
+    )
+
+    cfg = _cfg(media_renderer_url="http://10.0.20.10:8098", media_renderer_api_key="mr-key")
+    article = NewsArticleInput(slug="fallback-test", title="Fallback Test Artikel")
+    spec = ShortVideoSpec(
+        video_title="Fallback Short",
+        scenes=[
+            ShortScene(scene_type="hook", on_screen_title="Eins", spoken_text="Erster Satz."),
+            ShortScene(scene_type="fact", on_screen_title="Zwei", spoken_text="Zweiter Satz."),
+            ShortScene(scene_type="tip", on_screen_title="Drei", spoken_text="Dritter Satz."),
+            ShortScene(scene_type="cta", on_screen_title="Vier", spoken_text="Vierter Satz."),
+        ],
+    )
+    uploaded: dict[str, bytes] = {}
+    fake_nc = AsyncMock()
+    fake_nc.exists = AsyncMock(return_value=False)
+    fake_nc.download_bytes = AsyncMock(side_effect=FileNotFoundError("no asset"))
+    fake_nc.upload_bytes = AsyncMock(side_effect=lambda p, b, content_type="": uploaded.__setitem__(p, b))
+    fake_nc.upload_markdown = AsyncMock(side_effect=lambda p, txt: uploaded.__setitem__(p, txt.encode("utf-8")))
+    fake_router = AsyncMock()
+    fake_router.synthesize_speech = AsyncMock(return_value=(b"WAV" * 500, "OpenMOSS-TTS"))
+    fake_composed = {
+        "mp4_bytes": b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 512,
+        "voiceover_bytes": b"RIFFWAVE",
+        "srt_text": "1\n00:00:00,000 --> 00:00:02,000\nTest\n",
+        "ass_text": "",
+        "duration_seconds": 8.0,
+        "scene_durations": [2.0, 2.0, 2.0, 2.0],
+        "has_audio": True,
+    }
+
+    with (
+        patch("apotheken_ai.mcp_servers.mcp_content_studio.get_settings", return_value=cfg),
+        patch("apotheken_ai.mcp_servers.mcp_content_studio.get_staff_nc", return_value=fake_nc),
+        patch("apotheken_ai.mcp_servers.mcp_content_studio.get_router", return_value=fake_router),
+        patch(
+            "apotheken_ai.mcp_servers.mcp_content_studio.MediaRendererClient.render_hyperframes_short",
+            new_callable=AsyncMock,
+            side_effect=httpx.ConnectTimeout("port 8098 filtered"),
+        ),
+        patch("apotheken_ai.mcp_servers.mcp_content_studio.compose_short_video", return_value=fake_composed),
+    ):
+        res = await render_short_video_impl(article, spec)
+
+    assert res["renderer"] == "local-ffmpeg-fallback"
+    assert any(p.endswith("short_video.mp4") for p in uploaded)
+
+
 def test_website_bearer_allowlist_for_social_routes():
     cfg = _cfg()
     tc = TestClient(srv.app)
