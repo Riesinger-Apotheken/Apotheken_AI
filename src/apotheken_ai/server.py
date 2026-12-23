@@ -33,6 +33,7 @@ from apotheken_ai.mcp_servers.mcp_social_publisher import (
     social_publish_asset_impl,
     social_publisher_status_impl,
     social_upload_custom_asset_impl,
+    social_verify_assets_impl,
 )
 from apotheken_ai.orchestrator.jobs import (
     create_job,
@@ -102,6 +103,7 @@ _WEBSITE_ALLOWED_POST_PATHS = (
     "/api/public/website-news/content-upload",
     "/api/public/website-news/content-publish",
     "/api/public/website-news/content-delete",
+    "/api/public/website-news/content-verify",
 )
 _WEBSITE_CONTENT_PACK_GET_RE = re.compile(r"^/api/public/website-news/content-pack/[0-9a-f]{12}$")
 
@@ -380,6 +382,10 @@ class WebsiteSocialPublishRequest(BaseModel):
 
 class WebsiteSocialDeleteRequest(BaseModel):
     nc_path: str = Field(min_length=1, max_length=500)
+
+
+class WebsiteSocialVerifyRequest(BaseModel):
+    nc_paths: list[str] = Field(default_factory=list, max_length=100)
 
 
 @fastapi_app.get("/health")
@@ -675,6 +681,15 @@ async def api_public_website_news_content_delete(req: WebsiteSocialDeleteRequest
     except Exception as exc:
         logger.exception("Social delete failed: %s", exc)
         raise HTTPException(status_code=500, detail=f"Delete error: {exc}") from exc
+
+
+@fastapi_app.post("/api/public/website-news/content-verify")
+async def api_public_website_news_content_verify(req: WebsiteSocialVerifyRequest) -> dict[str, Any]:
+    try:
+        return await social_verify_assets_impl(req.nc_paths)
+    except Exception as exc:
+        logger.exception("Social verify failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Verify error: {exc}") from exc
 
 
 @fastapi_app.get("/api/public/website-news/social-status")

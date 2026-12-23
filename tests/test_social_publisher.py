@@ -18,6 +18,7 @@ from apotheken_ai.mcp_servers.mcp_social_publisher import (
     social_delete_asset_impl,
     social_publish_asset_impl,
     social_upload_custom_asset_impl,
+    social_verify_assets_impl,
 )
 import apotheken_ai.server as srv
 
@@ -323,6 +324,11 @@ def test_website_bearer_allowlist_for_social_routes():
         patch("apotheken_ai.server.get_settings", return_value=cfg),
         patch("apotheken_ai.server.load_job", side_effect=lambda jid: fake_job if jid == "abcdef123456" else other_job),
         patch("apotheken_ai.server.social_delete_asset_impl", new_callable=AsyncMock, return_value={"deleted": True}),
+        patch(
+            "apotheken_ai.server.social_verify_assets_impl",
+            new_callable=AsyncMock,
+            return_value={"exists": {"a": True, "b": False}, "checked": 2},
+        ),
     ):
         assert tc.get("/api/public/website-news/social-status", headers={"Authorization": "Bearer web-tok"}).status_code == 200
         r_ok = tc.get("/api/public/website-news/content-pack/abcdef123456", headers={"Authorization": "Bearer web-tok"})
@@ -340,3 +346,33 @@ def test_website_bearer_allowlist_for_social_routes():
             json={"nc_path": "KI-Workspace/30_Social-Media-Archiv/2026/12/x/a.png"},
         )
         assert r_del.status_code == 200
+
+        r_ver = tc.post(
+            "/api/public/website-news/content-verify",
+            headers={"Authorization": "Bearer web-tok"},
+            json={"nc_paths": ["a", "b"]},
+        )
+        assert r_ver.status_code == 200
+        assert r_ver.json()["exists"]["b"] is False
+
+
+@pytest.mark.anyio
+async def test_social_verify_assets_handles_missing_and_unmanaged_paths():
+    cfg = _cfg()
+    existing_path = "KI-Workspace/01_KI-Review-Staging/Content-Pakete/2026-12-23_ok/google_card.png"
+    missing_path = "KI-Workspace/01_KI-Review-Staging/Content-Pakete/2026-12-23_gone/short_video.mp4"
+    forbidden_path = "KI-Verwaltung/01_Personalakten/secret.pdf"
+
+    fake_nc = AsyncMock()
+    fake_nc.exists = AsyncMock(side_effect=lambda p: p == existing_path)
+
+    with (
+        patch("apotheken_ai.mcp_servers.mcp_social_publisher.get_settings", return_value=cfg),
+        patch("apotheken_ai.mcp_servers.mcp_social_publisher.get_staff_nc", return_value=fake_nc),
+    ):
+        out = await social_verify_assets_impl([existing_path, missing_path, forbidden_path, existing_path])
+
+    assert out["checked"] == 3
+    assert out["exists"][existing_path] is True
+    assert out["exists"][missing_path] is False
+    assert out["exists"][forbidden_path] is False

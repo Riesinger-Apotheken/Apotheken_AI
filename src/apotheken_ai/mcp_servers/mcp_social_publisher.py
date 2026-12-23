@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import datetime as dt
 import logging
@@ -248,6 +249,35 @@ async def social_delete_asset_impl(nc_path: str) -> dict[str, Any]:
     return {"deleted": True, "nc_path": norm}
 
 
+async def social_verify_assets_impl(nc_paths: list[str]) -> dict[str, Any]:
+    """Check which managed Nextcloud social paths still exist (invalid/unmanaged paths report False)."""
+    cfg = get_settings()
+    nc = get_staff_nc()
+    unique_paths: list[str] = []
+    seen: set[str] = set()
+    for raw in nc_paths or []:
+        s = str(raw or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            unique_paths.append(s)
+        if len(unique_paths) >= 100:
+            break
+
+    async def _check_one(raw_path: str) -> tuple[str, bool]:
+        try:
+            norm = validate_managed_social_nc_path(raw_path, cfg)
+        except PermissionError:
+            return raw_path, False
+        try:
+            return raw_path, bool(await nc.exists(norm))
+        except Exception as exc:
+            logger.debug("Nextcloud exists check failed for '%s': %s", norm, exc)
+            return raw_path, False
+
+    results = await asyncio.gather(*(_check_one(p) for p in unique_paths))
+    return {"exists": dict(results), "checked": len(results)}
+
+
 @mcp.tool()
 async def social_publisher_status() -> dict[str, Any]:
     """Check which social publishing platforms (Instagram, Facebook, Google, TikTok, YouTube) are configured."""
@@ -308,3 +338,9 @@ async def social_publish_asset(
 async def social_delete_asset(nc_path: str) -> dict[str, Any]:
     """Delete a managed social-media file or folder strictly inside Content-Pakete/ or 30_Social-Media-Archiv/."""
     return await social_delete_asset_impl(nc_path)
+
+
+@mcp.tool()
+async def social_verify_assets(nc_paths: list[str]) -> dict[str, Any]:
+    """Verify which managed Nextcloud social-media paths still exist."""
+    return await social_verify_assets_impl(nc_paths)
