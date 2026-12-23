@@ -288,6 +288,7 @@ async def generate_content_pack_for_article(
         )
     )
     channel_privacy = "public_ok" if use_cloud else "local_only"
+    mode_label = "Gemini + Fallback" if use_cloud else "lokales LLM"
 
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(article.slug or article.title)
@@ -295,8 +296,24 @@ async def generate_content_pack_for_article(
     base_web_url = build_nextcloud_web_url(base_dir, cfg.nextcloud_url)
     context_block = _article_context_block(article)
 
+    deliverables: list[dict[str, Any]] = []
+    completed_channels: list[str] = []
+    models: dict[str, str] = {}
+    all_files: list[str] = []
+
     def _log(msg: str) -> None:
         if job is not None:
+            job.result = {
+                "base_dir": base_dir,
+                "nc_web_url": base_web_url,
+                "channels": requested,
+                "completed_channels": list(completed_channels),
+                "total_channels": len(requested),
+                "current_step": msg,
+                "deliverables": list(deliverables),
+                "models": dict(models),
+                "file_count": len(all_files),
+            }
             append_log(job, msg)
         else:
             logger.info("content_pack[%s]: %s", clean_slug, msg)
@@ -345,13 +362,10 @@ async def generate_content_pack_for_article(
     gbp_out: dict[str, Any] = {}
     short_out: dict[str, Any] = {}
     tr_out: dict[str, Any] = {}
-    models: dict[str, str] = {}
-    deliverables: list[dict[str, Any]] = []
-    all_files: list[str] = []
     overview_rows: list[str] = []
 
     if "instagram" in requested:
-        _log("Erzeuge Instagram-Karussell-Spezifikation (lokales LLM)...")
+        _log(f"Erzeuge Instagram-Karussell-Spezifikation ({mode_label})...")
         ig_spec, ig_model = await _gen_channel("instagram", InstagramPackSpec, _fallback_instagram, 1400)
         models["instagram"] = ig_model
         _log(f"Rendere Instagram-Karussell ({len(ig_spec.slides)} Slides, Modell: {ig_model})...")
@@ -371,9 +385,11 @@ async def generate_content_pack_for_article(
         overview_rows.append(
             f"| **Instagram (1080×1350)** | {', '.join(f'`{f}`' for f in ig_out['slides'])} + `instagram_post.md` | `{ig_model}` |"
         )
+        completed_channels.append("instagram")
+        _log(f"Instagram abgeschlossen ({len(completed_channels)}/{len(requested)})")
 
     if "facebook" in requested:
-        _log("Erzeuge Facebook-Post-Spezifikation (lokales LLM)...")
+        _log(f"Erzeuge Facebook-Post-Spezifikation ({mode_label})...")
         fb_spec, fb_model = await _gen_channel("facebook", FacebookPackSpec, _fallback_facebook, 1000)
         models["facebook"] = fb_model
         _log(f"Rendere Facebook-Linkkarte & Text (Modell: {fb_model})...")
@@ -390,9 +406,11 @@ async def generate_content_pack_for_article(
             }
         )
         overview_rows.append(f"| **Facebook (1200×630)** | `facebook_card.png` + `facebook_post.md` | `{fb_model}` |")
+        completed_channels.append("facebook")
+        _log(f"Facebook abgeschlossen ({len(completed_channels)}/{len(requested)})")
 
     if "google" in requested:
-        _log("Erzeuge Google-Unternehmensprofil-Beitrag (lokales LLM)...")
+        _log(f"Erzeuge Google-Unternehmensprofil-Beitrag ({mode_label})...")
         gbp_spec, gbp_model = await _gen_channel("google", GoogleBusinessPostSpec, _fallback_google, 900)
         models["google"] = gbp_model
         _log(f"Rendere Google-Update-Grafik & Text (Modell: {gbp_model})...")
@@ -411,9 +429,11 @@ async def generate_content_pack_for_article(
         overview_rows.append(
             f"| **Google Unternehmensprofil (1200×900)** | `google_card.png` + `google_business_post.md` | `{gbp_model}` |"
         )
+        completed_channels.append("google")
+        _log(f"Google abgeschlossen ({len(completed_channels)}/{len(requested)})")
 
     if "short_video" in requested:
-        _log("Erzeuge Short-Video-Skript (lokales LLM)...")
+        _log(f"Erzeuge Short-Video-Skript ({mode_label})...")
         short_spec, short_model = await _gen_channel("short_video", ShortVideoSpec, _fallback_short, 1400)
         models["short_video"] = short_model
         _log(f"Rendere Hochformat-Short inkl. TTS & Untertitel (Modell: {short_model})...")
@@ -436,9 +456,11 @@ async def generate_content_pack_for_article(
         overview_rows.append(
             f"| **Short-Video (1080×1920)** | `short_video.mp4` ({short_out['duration_seconds']} s, `{short_out.get('renderer', 'local-ffmpeg')}`) + `short_voiceover.wav` + `short_subtitles.srt` + `short_skript.md` | `{short_model}` / `{short_out['tts_model']}` (`{short_out['voice_mode']}`) |"
         )
+        completed_channels.append("short_video")
+        _log(f"Short-Video abgeschlossen ({len(completed_channels)}/{len(requested)})")
 
     if "staff_training" in requested:
-        _log("Erzeuge internes Team-Schulungsskript (lokales LLM)...")
+        _log(f"Erzeuge internes Team-Schulungsskript ({mode_label})...")
         tr_spec, tr_model = await _gen_channel("staff_training", StaffTrainingScriptSpec, _fallback_training, 3600)
         models["staff_training"] = tr_model
         _log(f"Rendere Schulungsskript (.md), Handout (.docx) & Folien (.pptx) (Modell: {tr_model})...")
@@ -457,6 +479,8 @@ async def generate_content_pack_for_article(
         overview_rows.append(
             f"| **Mitarbeiterschulung** | `mitarbeiter_schulung_skript.md` + `mitarbeiter_schulung_handout.docx` + `mitarbeiter_schulung_folien.pptx` | `{tr_model}` |"
         )
+        completed_channels.append("staff_training")
+        _log(f"Team-Schulung abgeschlossen ({len(completed_channels)}/{len(requested)})")
 
     prompt_note = f"\n**Zusatz-Prompt:** {custom_prompt}  " if custom_prompt else ""
     overview_md = (
@@ -486,6 +510,9 @@ async def generate_content_pack_for_article(
         "nc_web_url": base_web_url,
         "overview_path": overview_path,
         "channels": requested,
+        "completed_channels": completed_channels,
+        "total_channels": len(requested),
+        "current_step": "Abgeschlossen",
         "ai_mode": article.ai_mode,
         "video_visual_mode": article.video_visual_mode,
         "custom_prompt": custom_prompt,

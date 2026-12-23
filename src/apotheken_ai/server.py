@@ -37,6 +37,7 @@ from apotheken_ai.mcp_servers.mcp_social_publisher import (
 )
 from apotheken_ai.orchestrator.jobs import (
     create_job,
+    find_active_content_pack_job,
     init_job_store_and_recover,
     list_jobs,
     load_job,
@@ -513,12 +514,27 @@ async def api_get_job(job_id: str) -> dict[str, Any]:
     return job.model_dump()
 
 
+_CONTENT_PACK_START_LOCK = asyncio.Lock()
+
+
+async def _start_or_reuse_content_pack_job(req: WebsiteNewsContentPackRequest) -> dict[str, Any]:
+    async with _CONTENT_PACK_START_LOCK:
+        existing = find_active_content_pack_job(req.slug or req.title)
+        if existing is not None:
+            return {
+                "job_id": existing.job_id,
+                "status": existing.status,
+                "already_running": True,
+            }
+        raw_payload = req.model_dump()
+        job = create_job("content_pack", dict(raw_payload))
+        asyncio.create_task(run_content_pack_job(job, raw_params=raw_payload))
+        return {"job_id": job.job_id, "status": job.status, "already_running": False}
+
+
 @fastapi_app.post("/api/jobs/content-pack")
 async def api_start_content_pack_job(req: WebsiteNewsContentPackRequest) -> dict[str, Any]:
-    raw_payload = req.model_dump()
-    job = create_job("content_pack", dict(raw_payload))
-    asyncio.create_task(run_content_pack_job(job, raw_params=raw_payload))
-    return {"job_id": job.job_id, "status": job.status}
+    return await _start_or_reuse_content_pack_job(req)
 
 
 @fastapi_app.post("/api/chat")
@@ -609,10 +625,7 @@ async def api_public_website_news_draft(req: WebsiteNewsDraftRequest) -> dict[st
 
 @fastapi_app.post("/api/public/website-news/content-pack")
 async def api_public_website_news_content_pack(req: WebsiteNewsContentPackRequest) -> dict[str, Any]:
-    raw_payload = req.model_dump()
-    job = create_job("content_pack", dict(raw_payload))
-    asyncio.create_task(run_content_pack_job(job, raw_params=raw_payload))
-    return {"job_id": job.job_id, "status": job.status}
+    return await _start_or_reuse_content_pack_job(req)
 
 
 @fastapi_app.get("/api/public/website-news/content-pack/{job_id}")

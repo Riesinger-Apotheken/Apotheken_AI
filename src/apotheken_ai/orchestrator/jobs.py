@@ -243,6 +243,25 @@ def list_jobs(limit: int = 30) -> list[JobRecord]:
         return [_row_to_job(r) for r in rows]
 
 
+def find_active_content_pack_job(slug: str) -> JobRecord | None:
+    """Return an active (queued/running) content_pack job matching the normalized article slug."""
+    from apotheken_ai.mcp_servers.mcp_nextcloud import slugify
+
+    target = slugify(slug or "")
+    if not target:
+        return None
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE job_type = 'content_pack' AND status IN ('queued', 'running') ORDER BY created_at DESC"
+        ).fetchall()
+    for row in rows:
+        rec = _row_to_job(row)
+        candidate = slugify(str(rec.params.get("slug") or rec.params.get("title") or ""))
+        if candidate == target:
+            return rec
+    return None
+
+
 def append_log(rec: JobRecord, message: str) -> None:
     strict_hr = rec.job_type in HR_JOB_TYPES
     rec.logs.append(f"[{_now()}] {redact_accidental_pii(message, strict_hr=strict_hr)}")

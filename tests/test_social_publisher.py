@@ -376,3 +376,65 @@ async def test_social_verify_assets_handles_missing_and_unmanaged_paths():
     assert out["exists"][existing_path] is True
     assert out["exists"][missing_path] is False
     assert out["exists"][forbidden_path] is False
+
+
+def test_content_pack_deduplicates_active_slug_and_allows_after_completion(tmp_path):
+    from apotheken_ai.orchestrator.jobs import load_job, save_job
+
+    cfg = _cfg(data_dir=tmp_path)
+    tc = TestClient(srv.app)
+    hdr = {"Authorization": "Bearer web-tok"}
+    run_mock = AsyncMock(return_value=None)
+
+    with (
+        patch("apotheken_ai.server.get_settings", return_value=cfg),
+        patch("apotheken_ai.orchestrator.jobs.get_settings", return_value=cfg),
+        patch("apotheken_ai.server.run_content_pack_job", new=run_mock),
+    ):
+        r1 = tc.post(
+            "/api/public/website-news/content-pack",
+            headers=hdr,
+            json={"slug": "vitamin-d", "title": "Vitamin D Ratgeber"},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["already_running"] is False
+        j1 = d1["job_id"]
+
+        # Second request for same slug reuses active job and does not spawn another task
+        r2 = tc.post(
+            "/api/public/website-news/content-pack",
+            headers=hdr,
+            json={"slug": "vitamin-d", "title": "Vitamin D Ratgeber"},
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["already_running"] is True
+        assert d2["job_id"] == j1
+        assert run_mock.call_count == 1
+
+        # Different slug starts normally
+        r_other = tc.post(
+            "/api/public/website-news/content-pack",
+            headers=hdr,
+            json={"slug": "pollenallergie", "title": "Pollenallergie"},
+        )
+        assert r_other.status_code == 200
+        assert r_other.json()["already_running"] is False
+        assert r_other.json()["job_id"] != j1
+
+        # Once j1 finishes, same slug may start a fresh job
+        rec = load_job(j1)
+        assert rec is not None
+        rec.status = "completed"
+        save_job(rec)
+
+        r3 = tc.post(
+            "/api/public/website-news/content-pack",
+            headers=hdr,
+            json={"slug": "vitamin-d", "title": "Vitamin D Ratgeber"},
+        )
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["already_running"] is False
+        assert d3["job_id"] != j1
