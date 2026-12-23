@@ -154,7 +154,65 @@ async def render_short_video_impl(
     media_renderer = MediaRendererClient(cfg)
     base = _pack_base_dir(article, target_dir)
 
+    use_cloud = (
+        False
+        if article.ai_mode == "local"
+        else bool(
+            (cfg.gemini_api_key or "").strip()
+            and (cfg.gemini_content_studio_enabled or article.ai_mode == "cloud")
+        )
+    )
+    want_ai_bg = use_cloud and (
+        article.video_visual_mode in ("ai_backdrop", "veo_broll")
+        or (article.video_visual_mode == "auto" and cfg.gemini_enable_ai_visuals)
+    )
+    want_veo = use_cloud and (
+        article.video_visual_mode == "veo_broll"
+        or (article.video_visual_mode == "auto" and cfg.gemini_enable_veo_broll)
+    )
+
     logo_bytes, bg_bytes = await fetch_brand_assets(nc)
+    ai_backdrop_path = ""
+    ai_image_model = ""
+    if want_ai_bg:
+        visual_prompt = (
+            f"Minimalist, calm editorial photography backdrop for a German pharmacy health tip about: "
+            f"{article.title}. Deep apothecary teal lighting mood (#082F3A and #1A9BA5), clean shallow "
+            f"depth of field, modern bright pharmacy aesthetic. Strictly NO text, NO letters, NO numbers, "
+            f"NO logos, NO watermarks, NO brand packaging."
+        )
+        try:
+            ai_bg, ai_image_model = await router.generate_gemini_image(
+                visual_prompt,
+                aspect_ratio="9:16",
+                privacy="public_ok",
+            )
+            bg_bytes = ai_bg
+            ai_backdrop_path = f"{base}/short_backdrop_ai.png"
+            await nc.upload_bytes(ai_backdrop_path, ai_bg, content_type="image/png")
+        except Exception as exc:
+            logger.info("Gemini AI backdrop unavailable (%s); keeping standard Hintergrund.png.", exc)
+
+    veo_broll_path = ""
+    veo_model_used = ""
+    if want_veo:
+        veo_prompt = (
+            f"Calm 9:16 vertical cinematic B-roll for a trusted German pharmacy health tip about: "
+            f"{article.title}. Soft morning light, clean modern apothecary ambience, subtle deep teal "
+            f"accents, smooth slow camera drift. Strictly NO text, NO logos, NO spoken words, NO watermarks."
+        )
+        try:
+            veo_bytes, veo_model_used = await router.generate_veo_video_clip(
+                veo_prompt,
+                aspect_ratio="9:16",
+                duration_seconds=8,
+                privacy="public_ok",
+            )
+            veo_broll_path = f"{base}/short_veo_broll.mp4"
+            await nc.upload_bytes(veo_broll_path, veo_bytes, content_type="video/mp4")
+        except Exception as exc:
+            logger.warning("Gemini Veo B-Roll unavailable (%s); continuing without B-Roll clip.", exc)
+
     scene_pngs = await asyncio.to_thread(
         render_short_scene_pngs,
         spec,
@@ -170,21 +228,35 @@ async def render_short_video_impl(
     voice_mode = f"cloned ({sample_path})" if ref_wav_b64 else "voice_design (default)"
     tts_model_used = ""
     scene_wavs: list[bytes | None] = []
+    use_cloud_tts = use_cloud and cfg.gemini_enable_cloud_tts and not ref_wav_b64
 
     for idx, scene in enumerate(spec.scenes, start=1):
-        try:
-            wav_bytes, used_model = await router.synthesize_speech(
-                scene.spoken_text,
-                reference_wav_b64=ref_wav_b64,
-                voice_design_description=DEFAULT_VOICE_DESIGN_DESC,
-            )
-            scene_wavs.append(wav_bytes)
-            tts_model_used = used_model
-            if used_model != cfg.lemonade_tts_model:
-                voice_mode = f"fallback ({used_model})"
-        except Exception as exc:
-            logger.warning("Short scene %d TTS failed (%s); using silent segment.", idx, exc)
-            scene_wavs.append(None)
+        wav_bytes: bytes | None = None
+        if use_cloud_tts:
+            try:
+                wav_bytes, tts_model_used = await router.generate_gemini_tts_wav(
+                    scene.spoken_text,
+                    privacy="public_ok",
+                )
+                voice_mode = "gemini-cloud-tts"
+            except Exception as exc:
+                logger.info("Scene %d Gemini TTS unavailable (%s); falling back to Lemonade TTS.", idx, exc)
+                wav_bytes = None
+        if wav_bytes is None:
+            try:
+                wav_bytes, used_model = await router.synthesize_speech(
+                    scene.spoken_text,
+                    reference_wav_b64=ref_wav_b64,
+                    voice_design_description=DEFAULT_VOICE_DESIGN_DESC,
+                )
+                tts_model_used = used_model
+                if not ref_wav_b64 and used_model != cfg.lemonade_tts_model:
+                    voice_mode = f"fallback ({used_model})"
+                elif not ref_wav_b64:
+                    voice_mode = "voice_design (default)"
+            except Exception as exc:
+                logger.warning("Short scene %d TTS failed (%s); using silent segment.", idx, exc)
+        scene_wavs.append(wav_bytes)
 
     renderer_used = "local-ffmpeg"
     if media_renderer.is_configured():
@@ -218,6 +290,10 @@ async def render_short_video_impl(
         composed = await asyncio.to_thread(compose_short_video, scene_pngs, scene_wavs, spec.scenes)
 
     uploaded: list[str] = []
+    if ai_backdrop_path:
+        uploaded.append(ai_backdrop_path)
+    if veo_broll_path:
+        uploaded.append(veo_broll_path)
     mp4_path = f"{base}/short_video.mp4"
     wav_path = f"{base}/short_voiceover.wav"
     srt_path = f"{base}/short_subtitles.srt"
@@ -225,18 +301,23 @@ async def render_short_video_impl(
     await nc.upload_bytes(mp4_path, composed["mp4_bytes"], content_type="video/mp4")
     await nc.upload_bytes(wav_path, composed["voiceover_bytes"], content_type="audio/wav")
     await nc.upload_markdown(srt_path, composed["srt_text"])
-    await nc.upload_markdown(
-        md_path,
-        render_short_script_markdown(
-            article,
-            spec,
-            tts_model=tts_model_used or "silent-fallback",
-            voice_mode=voice_mode,
-            duration_seconds=composed["duration_seconds"],
-            scene_durations=composed["scene_durations"],
-            renderer=renderer_used,
-        ),
+    script_md = render_short_script_markdown(
+        article,
+        spec,
+        tts_model=tts_model_used or "silent-fallback",
+        voice_mode=voice_mode,
+        duration_seconds=composed["duration_seconds"],
+        scene_durations=composed["scene_durations"],
+        renderer=renderer_used,
     )
+    if ai_backdrop_path or veo_broll_path:
+        extras = ["\n## Optionale KI-Visuals"]
+        if ai_backdrop_path:
+            extras.append(f"- **KI-Hintergrund (9:16):** `{ai_backdrop_path}` (`{ai_image_model}`)")
+        if veo_broll_path:
+            extras.append(f"- **Veo B-Roll-Clip (8 s, 9:16):** `{veo_broll_path}` (`{veo_model_used}`)")
+        script_md += "\n".join(extras) + "\n"
+    await nc.upload_markdown(md_path, script_md)
     uploaded.extend([mp4_path, wav_path, srt_path, md_path])
 
     for fname, pbytes in scene_pngs:
@@ -250,6 +331,10 @@ async def render_short_video_impl(
         "voiceover_path": wav_path,
         "srt_path": srt_path,
         "script_path": md_path,
+        "ai_backdrop_path": ai_backdrop_path,
+        "ai_image_model": ai_image_model,
+        "veo_broll_path": veo_broll_path,
+        "veo_model": veo_model_used,
         "duration_seconds": composed["duration_seconds"],
         "has_audio": composed["has_audio"],
         "tts_model": tts_model_used or "silent-fallback",

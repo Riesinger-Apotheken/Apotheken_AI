@@ -279,6 +279,15 @@ async def generate_content_pack_for_article(
 
     requested = list(article.channels)
     custom_prompt = (article.custom_prompt or "").strip()
+    use_cloud = (
+        False
+        if article.ai_mode == "local"
+        else bool(
+            (cfg.gemini_api_key or "").strip()
+            and (cfg.gemini_content_studio_enabled or article.ai_mode == "cloud")
+        )
+    )
+    channel_privacy = "public_ok" if use_cloud else "local_only"
 
     date_prefix = dt.date.today().isoformat()
     clean_slug = slugify(article.slug or article.title)
@@ -293,7 +302,11 @@ async def generate_content_pack_for_article(
             logger.info("content_pack[%s]: %s", clean_slug, msg)
 
     await ensure_content_scaffolds_impl(force=False)
-    _log(f"Erstelle Content-Paket in Nextcloud: {base_dir} (Kanäle: {', '.join(requested)})")
+    _log(
+        f"Erstelle Content-Paket in Nextcloud: {base_dir} "
+        f"(Kanäle: {', '.join(requested)}, KI-Modus: {article.ai_mode}/{channel_privacy}, "
+        f"Video-Visuals: {article.video_visual_mode})"
+    )
 
     async def _gen_channel(channel: str, schema: type, fallback_fn, max_tokens: int):
         ch_cfg = prompts.get(channel) or {}
@@ -315,8 +328,8 @@ async def generate_content_pack_for_article(
                     {"role": "user", "content": usr_prompt},
                 ],
                 schema=schema,
-                privacy="local_only",
-                prefer_frontier=False,
+                privacy=channel_privacy,
+                prefer_frontier=use_cloud,
                 fast=True,
                 enable_thinking=False,
                 temperature=0.25,
@@ -452,6 +465,7 @@ async def generate_content_pack_for_article(
         f"**Auslöser:** `{article.trigger_source}` | **Artikel-Status:** `{article.status}`  \n"
         f"**Basisartikel:** {article_url}  \n"
         f"**Ordner:** `{base_dir}`  \n"
+        f"**KI-Modus:** `{article.ai_mode}` (`{channel_privacy}`) | **Video-Visuals:** `{article.video_visual_mode}`  \n"
         f"**Kanäle:** {', '.join(requested)}{prompt_note}\n"
         f"**Scaffolds & Stimmprobe:** `{cfg.content_scaffolds_nc_path}/` & `{cfg.voice_sample_nc_path}/`\n\n"
         f"## Enthaltene Deliverables\n\n"
@@ -472,6 +486,8 @@ async def generate_content_pack_for_article(
         "nc_web_url": base_web_url,
         "overview_path": overview_path,
         "channels": requested,
+        "ai_mode": article.ai_mode,
+        "video_visual_mode": article.video_visual_mode,
         "custom_prompt": custom_prompt,
         "instagram": ig_out,
         "facebook": fb_out,

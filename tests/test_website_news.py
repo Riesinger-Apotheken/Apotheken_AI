@@ -153,7 +153,7 @@ async def test_draft_website_news_article_uses_local_only_kb_and_pubmed() -> Non
     ):
         result = await draft_website_news_article(
             existing_titles=["Ganz anderes Thema"],
-            settings=Settings(orchestrator_api_key="admin"),
+            settings=Settings(orchestrator_api_key="admin", gemini_api_key=""),
         )
 
     assert result["title"] == "Vitamin D im Winter richtig einnehmen"
@@ -169,6 +169,74 @@ async def test_draft_website_news_article_uses_local_only_kb_and_pubmed() -> Non
     for call in fake_router.chat.await_args_list:
         assert call.kwargs["privacy"] == "local_only"
         assert call.kwargs["fast"] is True
+
+
+@pytest.mark.anyio
+async def test_draft_website_news_article_uses_gemini_grounding_when_enabled() -> None:
+    fake_feeds = [
+        {
+            "title": "Neue Grippe-Impfempfehlung",
+            "summary": "STIKO aktualisiert Hinweise.",
+            "url": "https://www.tagesschau.de/wissen/gesundheit/grippe-test",
+            "source": "Tagesschau Gesundheit",
+            "published_at": "Mon, 14 Dec 2026 08:00:00 GMT",
+        }
+    ]
+    llm_payload = {
+        "title": "Grippe-Impfung: Das gilt aktuell",
+        "slug": "grippe-impfung-aktuell",
+        "category": "Gesundheit & Vorsorge",
+        "meta_description": "Aktuelle Informationen zur Grippe-Impfung aus den Riesinger Apotheken.",
+        "summary": "Kompakter Überblick.",
+        "key_takeaways": ["Frühzeitig impfen"],
+        "body_markdown": "## Grippe-Impfung\n\nWichtige Hinweise.",
+        "faq_items": [],
+        "sources": [],
+        "keywords": ["Grippe", "Impfung"],
+    }
+    fake_router = MagicMock()
+    fake_router.gemini_grounded_research = AsyncMock(
+        return_value={
+            "grounded": True,
+            "model": "gemini-4-carbon",
+            "text": "STIKO empfiehlt die jährliche Impfung ab Oktober.",
+            "sources": [{"title": "RKI", "url": "https://www.rki.de/grippe"}],
+        }
+    )
+    fake_router.chat = AsyncMock(
+        return_value={"text": json.dumps(llm_payload), "provider": "gemini", "model": "gemini-4-carbon"}
+    )
+
+    with (
+        patch(
+            "apotheken_ai.orchestrator.workflows.website_news.fetch_current_health_news_feeds",
+            AsyncMock(return_value=fake_feeds),
+        ),
+        patch(
+            "apotheken_ai.orchestrator.workflows.website_news.query_website_public_kb",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "apotheken_ai.orchestrator.workflows.website_news.search_pubmed_sanitized",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "apotheken_ai.orchestrator.workflows.website_news.get_router",
+            return_value=fake_router,
+        ),
+    ):
+        result = await draft_website_news_article(
+            prefer_cloud=True,
+            settings=Settings(orchestrator_api_key="admin", gemini_api_key="test-key"),
+        )
+
+    assert result["provider_used"] == "gemini"
+    assert result["model_used"] == "gemini-4-carbon"
+    assert result["grounded"] is True
+    assert any(s["url"] == "https://www.rki.de/grippe" for s in result["sources"])
+    fake_router.gemini_grounded_research.assert_awaited_once()
+    assert fake_router.chat.await_args.kwargs["privacy"] == "public_ok"
+    assert fake_router.chat.await_args.kwargs["prefer_frontier"] is True
 
 
 @pytest.mark.anyio
@@ -209,7 +277,7 @@ async def test_public_website_news_endpoint_token_isolation() -> None:
             )
             assert ok_resp.status_code == 200
             assert ok_resp.json()["slug"] == "testartikel"
-            mock_fn.assert_awaited_once_with(topic_hint="Allergie", existing_titles=["Alt"])
+            mock_fn.assert_awaited_once_with(topic_hint="Allergie", existing_titles=["Alt"], prefer_cloud=None)
 
             # Website token must remain strictly blocked from internal endpoints
             blocked_jobs = await client.get(

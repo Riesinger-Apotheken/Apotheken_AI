@@ -22,15 +22,37 @@ class Settings(BaseSettings):
     lemonade_tts_model: str = "OpenMOSS-TTS"
     lemonade_tts_fallback_model: str = "kokoro-german"
 
-    # Google Gemini (primary + automatic model cascade)
+    # Google Gemini (primary + automatic model cascade & paid media capabilities)
     gemini_api_key: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     gemini_model: str = "gemini-4-carbon"
     gemini_fallback_models: list[str] = [
         "gemini-3.8-flash",
         "gemini-3.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
         "gemini-3.5-flash-lite",
     ]
+    gemini_articles_enabled: bool = True
+    gemini_content_studio_enabled: bool = True
+    gemini_image_model: str = "gemini-3.1-flash-image"
+    gemini_image_fallback_models: list[str] = [
+        "gemini-3-pro-image",
+        "gemini-2.5-flash-image",
+    ]
+    gemini_enable_ai_visuals: bool = True
+    gemini_tts_model: str = "gemini-3.8-flash-tts"
+    gemini_tts_fallback_models: list[str] = [
+        "gemini-2.5-flash-preview-tts",
+    ]
+    gemini_tts_voice: str = "Charon"
+    gemini_enable_cloud_tts: bool = True
+    gemini_veo_model: str = "veo-3.1-fast-generate-001"
+    gemini_veo_fallback_models: list[str] = [
+        "veo-3.0-fast-generate-001",
+        "veo-3.0-generate-001",
+    ]
+    gemini_enable_veo_broll: bool = False
 
     # Nextcloud (outbound HTTPS via reverse proxy — separate staff & HR accounts)
     nextcloud_url: str = "https://nextcloud.apo-riesinger.de"

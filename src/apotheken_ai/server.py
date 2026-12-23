@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -332,6 +332,7 @@ class WebsiteChatRequest(BaseModel):
 class WebsiteNewsDraftRequest(BaseModel):
     topic_hint: str = Field(default="", max_length=300)
     existing_titles: list[str] = Field(default_factory=list, max_length=50)
+    ai_mode: Literal["auto", "cloud", "local"] = "auto"
 
 
 class WebsiteNewsContentPackRequest(BaseModel):
@@ -353,6 +354,8 @@ class WebsiteNewsContentPackRequest(BaseModel):
     channels: list[str] = Field(
         default_factory=lambda: ["instagram", "facebook", "google", "short_video", "staff_training"]
     )
+    ai_mode: Literal["auto", "cloud", "local"] = "auto"
+    video_visual_mode: Literal["auto", "standard", "ai_backdrop", "veo_broll"] = "auto"
 
 
 class WebsiteSocialUploadRequest(BaseModel):
@@ -424,6 +427,7 @@ async def health() -> dict[str, Any]:
         "qdrant": "ok" if qdrant_ok else "error",
         "media_renderer": media_renderer_status,
         "gemini_configured": bool(get_settings().gemini_api_key),
+        "gemini": router.gemini_status(),
         "agents": [a.id for a in list_agents()],
     }
 
@@ -583,10 +587,14 @@ async def api_public_website_kb_sync(
 
 @fastapi_app.post("/api/public/website-news/draft")
 async def api_public_website_news_draft(req: WebsiteNewsDraftRequest) -> dict[str, Any]:
+    prefer_cloud: bool | None = (
+        False if req.ai_mode == "local" else (True if req.ai_mode == "cloud" else None)
+    )
     try:
         return await draft_website_news_article(
             topic_hint=req.topic_hint,
             existing_titles=req.existing_titles,
+            prefer_cloud=prefer_cloud,
         )
     except Exception as exc:
         logger.exception("Public website news drafting failed: %s", exc)

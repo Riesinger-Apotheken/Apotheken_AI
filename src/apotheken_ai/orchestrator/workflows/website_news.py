@@ -392,11 +392,18 @@ async def draft_website_news_article(
     *,
     topic_hint: str = "",
     existing_titles: list[str] | None = None,
+    prefer_cloud: bool | None = None,
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Generate a German SEO+GEO health news article draft using live RSS, Nextcloud KB, EuropePMC, and local LLM."""
+    """Generate a German SEO+GEO health news article draft using live RSS, Nextcloud KB, EuropePMC, optional Gemini Grounding, and LLM."""
     cfg = settings or get_settings()
+    use_cloud = bool(
+        (cfg.gemini_api_key or "").strip()
+        and (cfg.gemini_articles_enabled if prefer_cloud is None else prefer_cloud)
+    )
+    router = get_router()
+
     feed_items = await fetch_current_health_news_feeds(max_items=18, http_client=http_client)
     selected_topic, context_feeds = _pick_trending_topic(
         feed_items,
@@ -420,7 +427,20 @@ async def draft_website_news_article(
             logger.warning("EuropePMC lookup failed during news draft: %s", exc)
             return []
 
-    kb_hits, pubmed_hits = await asyncio.gather(_safe_kb(), _safe_pubmed())
+    async def _safe_grounding() -> dict[str, Any]:
+        if not use_cloud:
+            return {"grounded": False, "model": "", "text": "", "sources": []}
+        try:
+            return await router.gemini_grounded_research(search_query, privacy="public_ok")
+        except Exception as exc:
+            logger.info("Gemini grounding skipped during news draft: %s", exc)
+            return {"grounded": False, "model": "", "text": "", "sources": []}
+
+    kb_hits, pubmed_hits, grounded_info = await asyncio.gather(
+        _safe_kb(),
+        _safe_pubmed(),
+        _safe_grounding(),
+    )
 
     feed_block = "\n".join(
         f"- [{it.get('source', 'News')}] {it['title']} ({it.get('url', '')})\n  Kurzinfo: {it.get('summary', '')}"
@@ -438,6 +458,12 @@ async def draft_website_news_article(
     ) or "- Keine EuropePMC-Treffer zu diesem Suchbegriff."
 
     fallback_sources: list[dict[str, str]] = []
+    if grounded_info.get("grounded"):
+        for gs in grounded_info.get("sources") or []:
+            if isinstance(gs, dict) and gs.get("url"):
+                fallback_sources.append(
+                    {"title": str(gs.get("title") or "Google Search Quelle")[:160], "url": str(gs["url"])}
+                )
     for it in context_feeds:
         if it.get("url"):
             fallback_sources.append({"title": f"{it.get('source', 'Aktuelle Meldung')}: {it['title']}", "url": it["url"]})
@@ -472,28 +498,46 @@ async def draft_website_news_article(
         "}"
     )
 
+    grounding_block = ""
+    if grounded_info.get("grounded") and grounded_info.get("text"):
+        g_srcs = "\n".join(
+            f"- {s.get('title', '')} ({s.get('url', '')})"
+            for s in (grounded_info.get("sources") or [])[:5]
+            if isinstance(s, dict) and s.get("url")
+        )
+        grounding_block = (
+            f"\n\nGOOGLE SEARCH GROUNDING (aktuelle Leitlinien & Fakten, {grounded_info.get('model', '')}):\n"
+            f"{str(grounded_info['text'])[:2200]}\n"
+            + (f"Verifizierte Grounding-Quellen:\n{g_srcs}\n" if g_srcs else "")
+        )
+
     user_prompt = (
         f"GEWÄHLTES THEMA / TREND:\n{selected_topic}\n\n"
         f"AKTUELLE DEUTSCHE GESUNDHEITSNEWS (RSS):\n{feed_block}\n\n"
         f"INTERNES RIESINGER APOTHEKEN-WISSEN (Eigenmarken, Wiki, Fortbildungen, Leistungen):\n{kb_block}\n\n"
-        f"WISSENSCHAFTLICHE STUDIEN (EuropePMC):\n{pubmed_block}\n\n"
+        f"WISSENSCHAFTLICHE STUDIEN (EuropePMC):\n{pubmed_block}"
+        f"{grounding_block}\n\n"
         "Erstelle jetzt den vollständigen SEO- & GEO-optimierten Artikel-Entwurf als streng gültiges JSON."
     )
 
-    router = get_router()
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
 
+    llm_privacy = "public_ok" if use_cloud else "local_only"
     llm_resp = await router.chat(
         messages,
-        privacy="local_only",
+        privacy=llm_privacy,
+        prefer_frontier=use_cloud,
         fast=True,
         temperature=0.35,
-        max_tokens=2800,
+        max_tokens=3600 if use_cloud else 2800,
         enable_thinking=False,
+        response_format_json=True,
     )
+    model_used = str(llm_resp.get("model") or "")
+    provider_used = str(llm_resp.get("provider") or "")
     raw_content = str(llm_resp.get("text") or llm_resp.get("raw_text") or llm_resp.get("content") or "")
 
     parsed: dict[str, Any] | None = None
@@ -505,7 +549,7 @@ async def draft_website_news_article(
         parsed = None
 
     if parsed is None:
-        logger.warning("Primary JSON parse failed in website_news; attempting 1 local JSON repair retry.")
+        logger.warning("Primary JSON parse failed in website_news; attempting 1 JSON repair retry.")
         repair_messages: list[dict[str, Any]] = [
             {
                 "role": "system",
@@ -515,12 +559,16 @@ async def draft_website_news_article(
         ]
         repair_resp = await router.chat(
             repair_messages,
-            privacy="local_only",
+            privacy=llm_privacy,
+            prefer_frontier=use_cloud,
             fast=True,
             temperature=0.1,
-            max_tokens=2600,
+            max_tokens=3000 if use_cloud else 2600,
             enable_thinking=False,
+            response_format_json=True,
         )
+        model_used = str(repair_resp.get("model") or model_used)
+        provider_used = str(repair_resp.get("provider") or provider_used)
         repair_text = str(
             repair_resp.get("text") or repair_resp.get("raw_text") or repair_resp.get("content") or ""
         )
@@ -547,9 +595,13 @@ async def draft_website_news_article(
                 "keywords": [selected_topic[:40], "Riesinger Apotheken", "Gesundheitsratgeber"],
             }
 
-    return _normalize_article_payload(
+    normalized = _normalize_article_payload(
         parsed,
         selected_topic=selected_topic,
         kb_hits_count=len(kb_hits),
         fallback_sources=fallback_sources,
     )
+    normalized["model_used"] = model_used
+    normalized["provider_used"] = provider_used
+    normalized["grounded"] = bool(grounded_info.get("grounded"))
+    return normalized

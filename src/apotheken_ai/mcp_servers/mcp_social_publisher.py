@@ -10,7 +10,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from apotheken_ai.clients.pool import get_staff_nc
+from apotheken_ai.clients.pool import get_router, get_staff_nc
 from apotheken_ai.clients.social_publishers import (
     SUPPORTED_PLATFORMS,
     build_nextcloud_web_url,
@@ -86,6 +86,7 @@ async def social_publisher_status_impl() -> dict[str, Any]:
     cfg = get_settings()
     return {
         "platforms": get_platform_status(cfg),
+        "gemini": get_router().gemini_status(),
         "archive_root": cfg.social_archive_nc_dir.strip().strip("/"),
         "content_packs_root": cfg.content_packs_nc_dir.strip().strip("/"),
     }

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import logging
 import re
 import time
+import wave
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -91,14 +94,17 @@ def extract_json_block(text: str) -> Any:
 
 
 def _should_cooldown_gemini_error(exc: Exception) -> bool:
-    """Only cool down Gemini model on quota/unavailability/missing-model errors (404/429/503/529)."""
+    """Cool down Gemini model on quota/billing/unavailability/missing-model errors (403/404/429/503/529)."""
     if isinstance(exc, (httpx.TimeoutException, APITimeoutError, TimeoutError)):
         return False
     status_code = getattr(exc, "status_code", None)
     if status_code is not None:
-        return int(status_code) in (404, 429, 503, 529)
-    msg = str(exc)
-    return any(tok in msg for tok in ("429", "503", "404", "RESOURCE_EXHAUSTED"))
+        return int(status_code) in (403, 404, 429, 503, 529)
+    msg = str(exc).upper()
+    return any(
+        tok in msg
+        for tok in ("429", "503", "404", "403", "RESOURCE_EXHAUSTED", "BILLING", "PERMISSION_DENIED")
+    )
 
 
 class ModelRouter:
@@ -150,6 +156,24 @@ class ModelRouter:
             if m and m not in seen:
                 seen.append(m)
         return seen
+
+    def gemini_status(self) -> dict[str, Any]:
+        """Return compact readiness summary of prepared Google Gemini text & media models."""
+        now = time.monotonic()
+        cooling = sorted(m for m, until in _GEMINI_COOLDOWN_UNTIL.items() if until > now)
+        return {
+            "configured": bool(self.gemini_key),
+            "text_model": self.settings.gemini_model,
+            "image_model": self.settings.gemini_image_model,
+            "tts_model": self.settings.gemini_tts_model,
+            "veo_model": self.settings.gemini_veo_model,
+            "articles_enabled": bool(self.settings.gemini_articles_enabled),
+            "content_studio_enabled": bool(self.settings.gemini_content_studio_enabled),
+            "ai_visuals_enabled": bool(self.settings.gemini_enable_ai_visuals),
+            "cloud_tts_enabled": bool(self.settings.gemini_enable_cloud_tts),
+            "veo_broll_enabled": bool(self.settings.gemini_enable_veo_broll),
+            "models_on_cooldown": cooling,
+        }
 
     def resolve_route(
         self, privacy: str = "local_only", prefer_frontier: bool = False, fast: bool = False
@@ -326,8 +350,9 @@ class ModelRouter:
                 "All Gemini cascade models failed (%s); falling back to local Lemonade Qwen.",
                 last_err,
             )
+            fallback_model = self.settings.lemonade_fast_model if fast else self.settings.lemonade_chat_model
             return await self._call_lemonade(
-                model=self.settings.lemonade_chat_model,
+                model=fallback_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -370,8 +395,9 @@ class ModelRouter:
             if result is not None:
                 return result
             logger.warning("Gemini tool chat failed (%s); falling back to Lemonade.", last_err)
+            fallback_model = self.settings.lemonade_fast_model if fast else self.settings.lemonade_chat_model
             return await self._call_lemonade(
-                model=self.settings.lemonade_chat_model,
+                model=fallback_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -493,6 +519,231 @@ class ModelRouter:
         if privacy != "public_ok" or not self.gemini_key:
             return {"grounded": False, "model": "", "text": "", "sources": []}
 
+    async def generate_gemini_image(
+        self,
+        prompt: str,
+        *,
+        aspect_ratio: str = "9:16",
+        privacy: str = "public_ok",
+    ) -> tuple[bytes, str]:
+        """Generate an editorial image via paid Gemini native image models (strictly public_ok)."""
+        if privacy != "public_ok":
+            raise PermissionError(f"Cloud Gemini image call denied for privacy='{privacy}'")
+        if not self.gemini_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+
+        safe_prompt = redact_accidental_pii(prompt)
+        candidates = list(
+            dict.fromkeys([self.settings.gemini_image_model, *self.settings.gemini_image_fallback_models])
+        )
+        now = time.monotonic()
+        active_models = [m for m in candidates if m and _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now] or [
+            m for m in candidates if m
+        ]
+        headers = {"x-goog-api-key": self.gemini_key, "Content-Type": "application/json"}
+        client = self._get_http()
+        last_err: Exception | None = None
+
+        for gem_model in active_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{gem_model}:generateContent"
+            for include_cfg in (True, False):
+                gen_cfg: dict[str, Any] = {"responseModalities": ["IMAGE"]}
+                if include_cfg and aspect_ratio:
+                    gen_cfg["imageConfig"] = {"aspectRatio": aspect_ratio}
+                payload = {"contents": [{"parts": [{"text": safe_prompt}]}], "generationConfig": gen_cfg}
+                try:
+                    async with self._cloud_sem:
+                        resp = await client.post(url, json=payload, headers=headers, timeout=90.0)
+                    if resp.status_code == 400 and include_cfg:
+                        continue
+                    if resp.status_code != 200:
+                        msg = resp.text[:240]
+                        if resp.status_code in (403, 404, 429, 503, 529) or "BILLING" in msg.upper():
+                            _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                        last_err = RuntimeError(f"Gemini image {gem_model} HTTP {resp.status_code}: {msg}")
+                        logger.warning("%s", last_err)
+                        break
+                    data = resp.json()
+                    for cand in data.get("candidates") or []:
+                        for part in cand.get("content", {}).get("parts") or []:
+                            inline = part.get("inlineData") or part.get("inline_data")
+                            if isinstance(inline, dict) and inline.get("data"):
+                                return base64.b64decode(inline["data"]), gem_model
+                    last_err = RuntimeError(f"Gemini image {gem_model} returned no inlineData image")
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if _should_cooldown_gemini_error(exc):
+                        _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                    logger.warning("Gemini image %s failed: %s", gem_model, str(exc)[:180])
+                    break
+        raise RuntimeError(f"All Gemini image models failed: {last_err}")
+
+    async def generate_gemini_tts_wav(
+        self,
+        text: str,
+        *,
+        voice_name: str = "",
+        privacy: str = "public_ok",
+    ) -> tuple[bytes, str]:
+        """Synthesize natural German speech via Gemini Cloud TTS and always return a valid RIFF WAV."""
+        if privacy != "public_ok":
+            raise PermissionError(f"Cloud Gemini TTS call denied for privacy='{privacy}'")
+        if not self.gemini_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+
+        clean_text = normalize_german_tts_text(redact_accidental_pii(text))
+        if not clean_text:
+            raise ValueError("TTS input text is empty after normalization.")
+
+        candidates = list(
+            dict.fromkeys([self.settings.gemini_tts_model, *self.settings.gemini_tts_fallback_models])
+        )
+        now = time.monotonic()
+        active_models = [m for m in candidates if m and _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now] or [
+            m for m in candidates if m
+        ]
+        chosen_voice = (voice_name or self.settings.gemini_tts_voice or "Charon").strip()
+        headers = {"x-goog-api-key": self.gemini_key, "Content-Type": "application/json"}
+        client = self._get_http()
+        last_err: Exception | None = None
+
+        for gem_model in active_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{gem_model}:generateContent"
+            payload = {
+                "contents": [{"parts": [{"text": clean_text}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": chosen_voice}}
+                    },
+                },
+            }
+            try:
+                async with self._cloud_sem:
+                    resp = await client.post(url, json=payload, headers=headers, timeout=90.0)
+                if resp.status_code != 200:
+                    msg = resp.text[:240]
+                    if resp.status_code in (403, 404, 429, 503, 529) or "BILLING" in msg.upper():
+                        _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                    last_err = RuntimeError(f"Gemini TTS {gem_model} HTTP {resp.status_code}: {msg}")
+                    logger.warning("%s", last_err)
+                    continue
+                data = resp.json()
+                for cand in data.get("candidates") or []:
+                    for part in cand.get("content", {}).get("parts") or []:
+                        inline = part.get("inlineData") or part.get("inline_data")
+                        if isinstance(inline, dict) and inline.get("data"):
+                            raw_audio = base64.b64decode(inline["data"])
+                            if not raw_audio.startswith(b"RIFF"):
+                                buf = io.BytesIO()
+                                with wave.open(buf, "wb") as wf:
+                                    wf.setnchannels(1)
+                                    wf.setsampwidth(2)
+                                    wf.setframerate(24000)
+                                    wf.writeframes(raw_audio)
+                                raw_audio = buf.getvalue()
+                            return raw_audio, gem_model
+                last_err = RuntimeError(f"Gemini TTS {gem_model} returned no inlineData audio")
+            except Exception as exc:
+                last_err = exc
+                if _should_cooldown_gemini_error(exc):
+                    _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                logger.warning("Gemini TTS %s failed: %s", gem_model, str(exc)[:180])
+        raise RuntimeError(f"All Gemini TTS models failed: {last_err}")
+
+    async def generate_veo_video_clip(
+        self,
+        prompt: str,
+        *,
+        aspect_ratio: str = "9:16",
+        duration_seconds: int = 8,
+        privacy: str = "public_ok",
+        poll_interval_seconds: float = 8.0,
+        poll_timeout_seconds: float = 240.0,
+    ) -> tuple[bytes, str]:
+        """Generate a vertical B-Roll clip via Google Veo predictLongRunning LRO (opt-in, public_ok)."""
+        if privacy != "public_ok":
+            raise PermissionError(f"Cloud Veo video call denied for privacy='{privacy}'")
+        if not self.gemini_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+
+        safe_prompt = redact_accidental_pii(prompt)
+        candidates = list(
+            dict.fromkeys([self.settings.gemini_veo_model, *self.settings.gemini_veo_fallback_models])
+        )
+        now = time.monotonic()
+        active_models = [m for m in candidates if m and _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now] or [
+            m for m in candidates if m
+        ]
+        headers = {"x-goog-api-key": self.gemini_key, "Content-Type": "application/json"}
+        client = self._get_http()
+        last_err: Exception | None = None
+
+        for veo_model in active_models:
+            start_url = f"https://generativelanguage.googleapis.com/v1beta/models/{veo_model}:predictLongRunning"
+            payload = {
+                "instances": [{"prompt": safe_prompt}],
+                "parameters": {
+                    "aspectRatio": aspect_ratio,
+                    "durationSeconds": duration_seconds,
+                    "sampleCount": 1,
+                },
+            }
+            try:
+                async with self._cloud_sem:
+                    resp = await client.post(start_url, json=payload, headers=headers, timeout=60.0)
+                if resp.status_code != 200:
+                    msg = resp.text[:240]
+                    if resp.status_code in (403, 404, 429, 503, 529) or "BILLING" in msg.upper():
+                        _GEMINI_COOLDOWN_UNTIL[veo_model] = time.monotonic() + 600.0
+                    last_err = RuntimeError(f"Veo {veo_model} HTTP {resp.status_code}: {msg}")
+                    logger.warning("%s", last_err)
+                    continue
+                op_name = str(resp.json().get("name") or "").strip().lstrip("/")
+                if not op_name:
+                    last_err = RuntimeError(f"Veo {veo_model} returned no operation name")
+                    continue
+
+                poll_url = f"https://generativelanguage.googleapis.com/v1beta/{op_name}"
+                deadline = time.monotonic() + poll_timeout_seconds
+                while time.monotonic() < deadline:
+                    poll_resp = await client.get(poll_url, headers={"x-goog-api-key": self.gemini_key}, timeout=30.0)
+                    poll_resp.raise_for_status()
+                    pdata = poll_resp.json()
+                    if pdata.get("done"):
+                        if pdata.get("error"):
+                            raise RuntimeError(f"Veo LRO error: {pdata['error']}")
+                        samples = (
+                            pdata.get("response", {})
+                            .get("generateVideoResponse", {})
+                            .get("generatedSamples")
+                            or []
+                        )
+                        if not samples:
+                            raise RuntimeError(f"Veo {veo_model} returned no generatedSamples")
+                        vid = samples[0].get("video") or {}
+                        if vid.get("bytesBase64Encoded"):
+                            return base64.b64decode(vid["bytesBase64Encoded"]), veo_model
+                        if vid.get("uri"):
+                            dl = await client.get(
+                                str(vid["uri"]),
+                                headers={"x-goog-api-key": self.gemini_key},
+                                follow_redirects=True,
+                                timeout=120.0,
+                            )
+                            dl.raise_for_status()
+                            return dl.content, veo_model
+                        raise RuntimeError(f"Veo {veo_model} sample missing uri/bytesBase64Encoded")
+                    await asyncio.sleep(poll_interval_seconds)
+                raise TimeoutError(f"Veo {veo_model} LRO timed out after {poll_timeout_seconds}s")
+            except Exception as exc:
+                last_err = exc
+                if _should_cooldown_gemini_error(exc):
+                    _GEMINI_COOLDOWN_UNTIL[veo_model] = time.monotonic() + 600.0
+                logger.warning("Veo %s failed: %s", veo_model, str(exc)[:180])
+        raise RuntimeError(f"All Veo video models failed: {last_err}")
+
         safe_query = redact_accidental_pii(query)
         client = self._get_http()
         for gem_model in self.gemini_cascade():
@@ -555,6 +806,231 @@ class ModelRouter:
                 continue
 
         return {"grounded": False, "model": "", "text": "", "sources": []}
+
+    async def generate_gemini_image(
+        self,
+        prompt: str,
+        *,
+        aspect_ratio: str = "9:16",
+        privacy: str = "public_ok",
+    ) -> tuple[bytes, str]:
+        """Generate an editorial image via paid Gemini native image models (strictly public_ok)."""
+        if privacy != "public_ok":
+            raise PermissionError(f"Cloud Gemini image call denied for privacy='{privacy}'")
+        if not self.gemini_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+
+        safe_prompt = redact_accidental_pii(prompt)
+        candidates = list(
+            dict.fromkeys([self.settings.gemini_image_model, *self.settings.gemini_image_fallback_models])
+        )
+        now = time.monotonic()
+        active_models = [m for m in candidates if m and _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now] or [
+            m for m in candidates if m
+        ]
+        headers = {"x-goog-api-key": self.gemini_key, "Content-Type": "application/json"}
+        client = self._get_http()
+        last_err: Exception | None = None
+
+        for gem_model in active_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{gem_model}:generateContent"
+            for include_cfg in (True, False):
+                gen_cfg: dict[str, Any] = {"responseModalities": ["IMAGE"]}
+                if include_cfg and aspect_ratio:
+                    gen_cfg["imageConfig"] = {"aspectRatio": aspect_ratio}
+                payload = {"contents": [{"parts": [{"text": safe_prompt}]}], "generationConfig": gen_cfg}
+                try:
+                    async with self._cloud_sem:
+                        resp = await client.post(url, json=payload, headers=headers, timeout=90.0)
+                    if resp.status_code == 400 and include_cfg:
+                        continue
+                    if resp.status_code != 200:
+                        msg = resp.text[:240]
+                        if resp.status_code in (403, 404, 429, 503, 529) or "BILLING" in msg.upper():
+                            _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                        last_err = RuntimeError(f"Gemini image {gem_model} HTTP {resp.status_code}: {msg}")
+                        logger.warning("%s", last_err)
+                        break
+                    data = resp.json()
+                    for cand in data.get("candidates") or []:
+                        for part in cand.get("content", {}).get("parts") or []:
+                            inline = part.get("inlineData") or part.get("inline_data")
+                            if isinstance(inline, dict) and inline.get("data"):
+                                return base64.b64decode(inline["data"]), gem_model
+                    last_err = RuntimeError(f"Gemini image {gem_model} returned no inlineData image")
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if _should_cooldown_gemini_error(exc):
+                        _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                    logger.warning("Gemini image %s failed: %s", gem_model, str(exc)[:180])
+                    break
+        raise RuntimeError(f"All Gemini image models failed: {last_err}")
+
+    async def generate_gemini_tts_wav(
+        self,
+        text: str,
+        *,
+        voice_name: str = "",
+        privacy: str = "public_ok",
+    ) -> tuple[bytes, str]:
+        """Synthesize natural German speech via Gemini Cloud TTS and always return a valid RIFF WAV."""
+        if privacy != "public_ok":
+            raise PermissionError(f"Cloud Gemini TTS call denied for privacy='{privacy}'")
+        if not self.gemini_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+
+        clean_text = normalize_german_tts_text(redact_accidental_pii(text))
+        if not clean_text:
+            raise ValueError("TTS input text is empty after normalization.")
+
+        candidates = list(
+            dict.fromkeys([self.settings.gemini_tts_model, *self.settings.gemini_tts_fallback_models])
+        )
+        now = time.monotonic()
+        active_models = [m for m in candidates if m and _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now] or [
+            m for m in candidates if m
+        ]
+        chosen_voice = (voice_name or self.settings.gemini_tts_voice or "Charon").strip()
+        headers = {"x-goog-api-key": self.gemini_key, "Content-Type": "application/json"}
+        client = self._get_http()
+        last_err: Exception | None = None
+
+        for gem_model in active_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{gem_model}:generateContent"
+            payload = {
+                "contents": [{"parts": [{"text": clean_text}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": chosen_voice}}
+                    },
+                },
+            }
+            try:
+                async with self._cloud_sem:
+                    resp = await client.post(url, json=payload, headers=headers, timeout=90.0)
+                if resp.status_code != 200:
+                    msg = resp.text[:240]
+                    if resp.status_code in (403, 404, 429, 503, 529) or "BILLING" in msg.upper():
+                        _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                    last_err = RuntimeError(f"Gemini TTS {gem_model} HTTP {resp.status_code}: {msg}")
+                    logger.warning("%s", last_err)
+                    continue
+                data = resp.json()
+                for cand in data.get("candidates") or []:
+                    for part in cand.get("content", {}).get("parts") or []:
+                        inline = part.get("inlineData") or part.get("inline_data")
+                        if isinstance(inline, dict) and inline.get("data"):
+                            raw_audio = base64.b64decode(inline["data"])
+                            if not raw_audio.startswith(b"RIFF"):
+                                buf = io.BytesIO()
+                                with wave.open(buf, "wb") as wf:
+                                    wf.setnchannels(1)
+                                    wf.setsampwidth(2)
+                                    wf.setframerate(24000)
+                                    wf.writeframes(raw_audio)
+                                raw_audio = buf.getvalue()
+                            return raw_audio, gem_model
+                last_err = RuntimeError(f"Gemini TTS {gem_model} returned no inlineData audio")
+            except Exception as exc:
+                last_err = exc
+                if _should_cooldown_gemini_error(exc):
+                    _GEMINI_COOLDOWN_UNTIL[gem_model] = time.monotonic() + 600.0
+                logger.warning("Gemini TTS %s failed: %s", gem_model, str(exc)[:180])
+        raise RuntimeError(f"All Gemini TTS models failed: {last_err}")
+
+    async def generate_veo_video_clip(
+        self,
+        prompt: str,
+        *,
+        aspect_ratio: str = "9:16",
+        duration_seconds: int = 8,
+        privacy: str = "public_ok",
+        poll_interval_seconds: float = 8.0,
+        poll_timeout_seconds: float = 240.0,
+    ) -> tuple[bytes, str]:
+        """Generate a vertical B-Roll clip via Google Veo predictLongRunning LRO (opt-in, public_ok)."""
+        if privacy != "public_ok":
+            raise PermissionError(f"Cloud Veo video call denied for privacy='{privacy}'")
+        if not self.gemini_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+
+        safe_prompt = redact_accidental_pii(prompt)
+        candidates = list(
+            dict.fromkeys([self.settings.gemini_veo_model, *self.settings.gemini_veo_fallback_models])
+        )
+        now = time.monotonic()
+        active_models = [m for m in candidates if m and _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now] or [
+            m for m in candidates if m
+        ]
+        headers = {"x-goog-api-key": self.gemini_key, "Content-Type": "application/json"}
+        client = self._get_http()
+        last_err: Exception | None = None
+
+        for veo_model in active_models:
+            start_url = f"https://generativelanguage.googleapis.com/v1beta/models/{veo_model}:predictLongRunning"
+            payload = {
+                "instances": [{"prompt": safe_prompt}],
+                "parameters": {
+                    "aspectRatio": aspect_ratio,
+                    "durationSeconds": duration_seconds,
+                    "sampleCount": 1,
+                },
+            }
+            try:
+                async with self._cloud_sem:
+                    resp = await client.post(start_url, json=payload, headers=headers, timeout=60.0)
+                if resp.status_code != 200:
+                    msg = resp.text[:240]
+                    if resp.status_code in (403, 404, 429, 503, 529) or "BILLING" in msg.upper():
+                        _GEMINI_COOLDOWN_UNTIL[veo_model] = time.monotonic() + 600.0
+                    last_err = RuntimeError(f"Veo {veo_model} HTTP {resp.status_code}: {msg}")
+                    logger.warning("%s", last_err)
+                    continue
+                op_name = str(resp.json().get("name") or "").strip().lstrip("/")
+                if not op_name:
+                    last_err = RuntimeError(f"Veo {veo_model} returned no operation name")
+                    continue
+
+                poll_url = f"https://generativelanguage.googleapis.com/v1beta/{op_name}"
+                deadline = time.monotonic() + poll_timeout_seconds
+                while time.monotonic() < deadline:
+                    poll_resp = await client.get(poll_url, headers={"x-goog-api-key": self.gemini_key}, timeout=30.0)
+                    poll_resp.raise_for_status()
+                    pdata = poll_resp.json()
+                    if pdata.get("done"):
+                        if pdata.get("error"):
+                            raise RuntimeError(f"Veo LRO error: {pdata['error']}")
+                        samples = (
+                            pdata.get("response", {})
+                            .get("generateVideoResponse", {})
+                            .get("generatedSamples")
+                            or []
+                        )
+                        if not samples:
+                            raise RuntimeError(f"Veo {veo_model} returned no generatedSamples")
+                        vid = samples[0].get("video") or {}
+                        if vid.get("bytesBase64Encoded"):
+                            return base64.b64decode(vid["bytesBase64Encoded"]), veo_model
+                        if vid.get("uri"):
+                            dl = await client.get(
+                                str(vid["uri"]),
+                                headers={"x-goog-api-key": self.gemini_key},
+                                follow_redirects=True,
+                                timeout=120.0,
+                            )
+                            dl.raise_for_status()
+                            return dl.content, veo_model
+                        raise RuntimeError(f"Veo {veo_model} sample missing uri/bytesBase64Encoded")
+                    await asyncio.sleep(poll_interval_seconds)
+                raise TimeoutError(f"Veo {veo_model} LRO timed out after {poll_timeout_seconds}s")
+            except Exception as exc:
+                last_err = exc
+                if _should_cooldown_gemini_error(exc):
+                    _GEMINI_COOLDOWN_UNTIL[veo_model] = time.monotonic() + 600.0
+                logger.warning("Veo %s failed: %s", veo_model, str(exc)[:180])
+        raise RuntimeError(f"All Veo video models failed: {last_err}")
 
     async def embed(self, texts: list[str], batch_size: int = 16) -> list[list[float]]:
         vectors: list[list[float]] = []

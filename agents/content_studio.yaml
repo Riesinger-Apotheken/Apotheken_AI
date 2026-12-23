@@ -1,9 +1,9 @@
 id: content_studio
 name: Riesinger Content Studio (Social Media, Shorts & Schulungsskript)
 field: marketing_content
-description: Erstellt aus Website-Newsartikeln reproduzierbare Instagram-Karussells, Facebook-Posts, Google-Unternehmensprofil-Beiträge, HyperFrames-Shorts (inkl. TTS/Stimmklon + Untertitel) und interne Team-Schulungsskripte in Nextcloud und verwaltet Archivierung, Löschung & Social-Publishing.
-privacy: local_only
-prefer_frontier: false
+description: Erstellt aus Website-Newsartikeln reproduzierbare Instagram-Karussells, Facebook-Posts, Google-Unternehmensprofil-Beiträge, HyperFrames-Shorts (inkl. TTS/Stimmklon + Untertitel) und interne Team-Schulungsskripte in Nextcloud und verwaltet Archivierung, Löschung & Social-Publishing. Nutzt für rein öffentliche Website-Inhalte optional Google Gemini (mit PII-Redaktion und automatischem Fallback auf lokales Qwen 4).
+privacy: public_ok
+prefer_frontier: true
 allowed_roles:
   - Mitarbeiter
   - Apotheker

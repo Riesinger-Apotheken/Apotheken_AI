@@ -48,6 +48,8 @@ class NewsArticleInput(BaseModel):
     trigger_source: str = "manual"
     custom_prompt: str = Field(default="", max_length=1500)
     channels: list[str] = Field(default_factory=lambda: list(DEFAULT_CONTENT_CHANNELS))
+    ai_mode: Literal["auto", "cloud", "local"] = "auto"
+    video_visual_mode: Literal["auto", "standard", "ai_backdrop", "veo_broll"] = "auto"
 
     @field_validator("article_url", mode="before")
     @classmethod
