@@ -1,0 +1,11 @@
+{
+  "name": "riesinger-media-renderer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "HyperFrames + FFmpeg Short-Video & Audio Normalization Service on pve-intern",
+  "dependencies": {
+    "gsap": "^3.12.5",
+    "hyperframes": "latest"
+  }
+}

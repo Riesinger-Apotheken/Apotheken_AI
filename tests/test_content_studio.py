@@ -16,6 +16,7 @@ from apotheken_ai.config import Settings
 from apotheken_ai.orchestrator.workflows.content_pack import generate_content_pack_for_article
 from apotheken_ai.orchestrator.workflows.content_pack_schemas import (
     FacebookPackSpec,
+    GoogleBusinessPostSpec,
     HvDialogue,
     InstagramPackSpec,
     InstagramSlide,
@@ -31,6 +32,7 @@ from apotheken_ai.templates.social_scaffolds import (
     build_subtitles,
     compose_short_video,
     render_facebook_card_png,
+    render_google_card_png,
     render_instagram_carousel_pngs,
     render_short_scene_pngs,
     render_staff_training_docx,
@@ -112,6 +114,15 @@ def test_renderers_produce_exact_dimensions_and_valid_files():
     )
     fb_png = render_facebook_card_png(fb_spec)
     assert Image.open(io.BytesIO(fb_png)).size == (1200, 630)
+
+    gbp_spec = GoogleBusinessPostSpec(
+        card_headline="Vitamin D im Winter richtig dosieren",
+        summary="Kompakter Hinweis für unsere Patientinnen und Patienten an allen 6 Standorten.",
+        cta_url="https://riesinger24.de/news/vitamin-d-winter-tipps",
+    )
+    gbp_png = render_google_card_png(gbp_spec)
+    assert Image.open(io.BytesIO(gbp_png)).size == (1200, 900)
+    assert "06_Google_Unternehmensprofil_Scaffold.md" in CONTENT_SCAFFOLD_DOCS
 
     short_spec = ShortVideoSpec(
         video_title="Vitamin D kurz erklärt",
@@ -264,15 +275,20 @@ async def test_content_pack_fallback_pipeline_and_website_auth_allowlist():
 
     assert res["models"]["instagram"] == "deterministic-fallback"
     assert res["models"]["facebook"] == "deterministic-fallback"
+    assert res["models"]["google"] == "deterministic-fallback"
     assert res["models"]["short_video"] == "deterministic-fallback"
     assert res["models"]["staff_training"] == "deterministic-fallback"
     assert any(p.endswith("00_Uebersicht_und_Freigabe.md") for p in uploaded)
     assert any(p.endswith("instagram_slide_01_cover.png") for p in uploaded)
     assert any(p.endswith("facebook_card.png") for p in uploaded)
+    assert any(p.endswith("google_card.png") for p in uploaded)
+    assert any(p.endswith("google_business_post.md") for p in uploaded)
     assert any(p.endswith("short_video.mp4") for p in uploaded)
     assert any(p.endswith("mitarbeiter_schulung_skript.md") for p in uploaded)
     assert any(p.endswith("mitarbeiter_schulung_handout.docx") for p in uploaded)
     assert any(p.endswith("mitarbeiter_schulung_folien.pptx") for p in uploaded)
+    assert len(res["deliverables"]) == 5
+    assert res["nc_web_url"].startswith("https://nextcloud.apo-riesinger.de/apps/files/files?dir=")
 
     # Confirm website bearer token allowlist includes POST /api/public/website-news/content-pack
     from starlette.testclient import TestClient
@@ -305,3 +321,58 @@ async def test_content_pack_fallback_pipeline_and_website_auth_allowlist():
             json={"slug": "test-slug", "title": "Test Artikel"},
         )
         assert r_denied.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_content_pack_custom_prompt_and_channel_filter():
+    article = _sample_article().model_copy(
+        update={
+            "custom_prompt": "Bitte besonders freundlich für Senioren formulieren.",
+            "channels": ["google"],
+        }
+    )
+    uploaded: dict[str, bytes] = {}
+    seen_prompts: list[str] = []
+
+    fake_nc = AsyncMock()
+    fake_nc.exists = AsyncMock(return_value=False)
+    fake_nc.mkcol_p = AsyncMock()
+    fake_nc.download_bytes = AsyncMock(side_effect=FileNotFoundError("no asset"))
+    fake_nc.upload_bytes = AsyncMock(side_effect=lambda p, b, content_type="": uploaded.__setitem__(p, b))
+    fake_nc.upload_markdown = AsyncMock(side_effect=lambda p, txt: uploaded.__setitem__(p, txt.encode("utf-8")))
+
+    async def fake_chat(messages, **kwargs):
+        seen_prompts.append(messages[-1]["content"])
+        return {
+            "text": json.dumps(
+                {
+                    "card_kicker": "RIESINGER APOTHEKEN",
+                    "card_headline": "Vitamin D im Alter sicher dosieren",
+                    "summary": "Freundlicher Google-Hinweis für Seniorinnen und Senioren.",
+                    "cta_label": "MEHR ERFAHREN",
+                    "cta_url": article.article_url,
+                }
+            ),
+            "provider": "lemonade",
+            "model": "Qwen4-35B-A3B-GGUF",
+        }
+
+    fake_router = AsyncMock()
+    fake_router.chat = AsyncMock(side_effect=fake_chat)
+
+    with (
+        patch("apotheken_ai.orchestrator.workflows.content_pack.get_staff_nc", return_value=fake_nc),
+        patch("apotheken_ai.orchestrator.workflows.content_pack.get_router", return_value=fake_router),
+        patch("apotheken_ai.mcp_servers.mcp_content_studio.get_staff_nc", return_value=fake_nc),
+        patch("apotheken_ai.mcp_servers.mcp_content_studio.get_router", return_value=fake_router),
+    ):
+        res = await generate_content_pack_for_article(article)
+
+    assert res["channels"] == ["google"]
+    assert res["models"] == {"google": "Qwen4-35B-A3B-GGUF"}
+    assert len(res["deliverables"]) == 1
+    assert res["deliverables"][0]["channel"] == "google"
+    assert any("besonders freundlich für Senioren" in p for p in seen_prompts)
+    assert any(p.endswith("google_card.png") for p in uploaded)
+    assert not any(p.endswith("instagram_slide_01_cover.png") for p in uploaded)
+    assert not any(p.endswith("short_video.mp4") for p in uploaded)

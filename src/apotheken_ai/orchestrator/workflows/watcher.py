@@ -297,7 +297,12 @@ async def inbox_watcher_loop(stop_event: asyncio.Event) -> None:
     from apotheken_ai.orchestrator.workflows.website_bot import sync_website_public_kb
 
     cfg = get_settings()
-    for studio_dir in (cfg.content_packs_nc_dir, cfg.content_scaffolds_nc_path, cfg.voice_sample_nc_path):
+    for studio_dir in (
+        cfg.content_packs_nc_dir,
+        cfg.content_scaffolds_nc_path,
+        cfg.voice_sample_nc_path,
+        cfg.social_archive_nc_dir,
+    ):
         try:
             await nc.mkcol_p(studio_dir)
         except Exception as exc:

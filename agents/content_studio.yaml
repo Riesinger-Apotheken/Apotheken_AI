@@ -1,7 +1,7 @@
 id: content_studio
 name: Riesinger Content Studio (Social Media, Shorts & Schulungsskript)
 field: marketing_content
-description: Erstellt aus Website-Newsartikeln reproduzierbare Instagram-Karussells, Facebook-Posts, Hochformat-Shorts (inkl. TTS/Stimmklon + Untertitel) und interne Team-Schulungsskripte in Nextcloud.
+description: Erstellt aus Website-Newsartikeln reproduzierbare Instagram-Karussells, Facebook-Posts, Google-Unternehmensprofil-Beiträge, HyperFrames-Shorts (inkl. TTS/Stimmklon + Untertitel) und interne Team-Schulungsskripte in Nextcloud und verwaltet Archivierung, Löschung & Social-Publishing.
 privacy: local_only
 prefer_frontier: false
 allowed_roles:
@@ -12,6 +12,7 @@ allowed_roles:
   - Verwaltung
 mcp_tools:
   - mcp-content-studio
+  - mcp-social-publisher
   - mcp-nextcloud
   - mcp-brain-rag
   - mcp-presentations

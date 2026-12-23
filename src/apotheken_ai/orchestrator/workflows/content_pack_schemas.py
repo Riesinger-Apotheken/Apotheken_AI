@@ -20,6 +20,15 @@ def _clean_str_list(values: list[str] | None, *, max_items: int, max_len: int) -
     return out
 
 
+DEFAULT_CONTENT_CHANNELS: tuple[str, ...] = (
+    "instagram",
+    "facebook",
+    "google",
+    "short_video",
+    "staff_training",
+)
+
+
 class NewsArticleInput(BaseModel):
     """Normalized article payload passed from riesinger24.de or MCP callers."""
 
@@ -37,11 +46,31 @@ class NewsArticleInput(BaseModel):
     article_url: str = ""
     status: str = "Draft"
     trigger_source: str = "manual"
+    custom_prompt: str = Field(default="", max_length=1500)
+    channels: list[str] = Field(default_factory=lambda: list(DEFAULT_CONTENT_CHANNELS))
 
     @field_validator("article_url", mode="before")
     @classmethod
     def _default_url(cls, value: object) -> str:
         return str(value or "").strip()[:500]
+
+    @field_validator("custom_prompt", mode="before")
+    @classmethod
+    def _norm_custom_prompt(cls, value: object) -> str:
+        return str(value or "").strip()[:1500]
+
+    @field_validator("channels", mode="before")
+    @classmethod
+    def _norm_channels(cls, value: object) -> list[str]:
+        if not isinstance(value, list) or not value:
+            return list(DEFAULT_CONTENT_CHANNELS)
+        allowed = set(DEFAULT_CONTENT_CHANNELS)
+        out: list[str] = []
+        for item in value:
+            c = str(item or "").strip().lower()
+            if c in allowed and c not in out:
+                out.append(c)
+        return out or list(DEFAULT_CONTENT_CHANNELS)
 
 
 class InstagramSlide(BaseModel):
@@ -155,6 +184,39 @@ class FacebookPackSpec(BaseModel):
             if len(out) >= 6:
                 break
         return out
+
+
+class GoogleBusinessPostSpec(BaseModel):
+    card_kicker: str = "RIESINGER APOTHEKEN"
+    card_headline: str
+    summary: str = ""
+    cta_label: str = "MEHR ERFAHREN"
+    cta_url: str = ""
+
+    @field_validator("card_kicker", mode="before")
+    @classmethod
+    def _norm_gkicker(cls, value: object) -> str:
+        return _clamp_str(str(value or "RIESINGER APOTHEKEN"), 34).upper()
+
+    @field_validator("card_headline", mode="before")
+    @classmethod
+    def _norm_gheadline(cls, value: object) -> str:
+        return _clamp_str(str(value or ""), 95)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _norm_gsummary(cls, value: object) -> str:
+        return str(value or "").strip()[:1400]
+
+    @field_validator("cta_label", mode="before")
+    @classmethod
+    def _norm_gcta(cls, value: object) -> str:
+        return _clamp_str(str(value or "MEHR ERFAHREN"), 28).upper()
+
+    @field_validator("cta_url", mode="before")
+    @classmethod
+    def _norm_gurl(cls, value: object) -> str:
+        return str(value or "").strip()[:500]
 
 
 class ShortScene(BaseModel):

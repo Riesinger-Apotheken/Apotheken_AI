@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 from apotheken_ai.clients.nextcloud import NextcloudClient
 from apotheken_ai.orchestrator.workflows.content_pack_schemas import (
     FacebookPackSpec,
+    GoogleBusinessPostSpec,
     InstagramPackSpec,
     NewsArticleInput,
     ShortScene,
@@ -159,6 +160,14 @@ CONTENT_SCAFFOLD_DOCS: dict[str, str] = {
 - `mitarbeiter_schulung_folien.pptx` (kompaktes 16:9-Team-Deck im Riesinger-Design)
 """,
     "05_Stimmprobe_Aufnahmetext.md": VOICE_RECORDING_SCRIPT_MD,
+    "06_Google_Unternehmensprofil_Scaffold.md": """# Master-Scaffold: Google Unternehmensprofil (1200×900, 4:3)
+
+**Zweck:** Sachlicher Local Post für alle 6 Riesinger Standorte (Wertingen, Dillingen, Gundelfingen, Meitingen, Buttenwiesen, Medipoint Altenmünster) inkl. gebrandeter 4:3-Grafik (`google_card.png`) und `MEHR ERFAHREN`-Link zum Ratgeber.
+
+## Regeln
+- 80–140 Wörter, ruhig & lokal nützlich, ohne Hashtag-Flut.
+- Hinweis auf persönliche Beratung vor Ort und ärztliche Abklärung bei anhaltenden Beschwerden.
+""",
 }
 
 
@@ -986,6 +995,106 @@ def render_facebook_post_markdown(article: NewsArticleInput, spec: FacebookPackS
     )
 
 
+def render_google_card_png(
+    spec: GoogleBusinessPostSpec,
+    *,
+    logo_bytes: bytes | None = None,
+    bg_bytes: bytes | None = None,
+) -> bytes:
+    """Render 1200x900 branded Google Business Profile (4:3) update card."""
+    W, H = 1200, 900
+    canvas = _make_canvas(W, H, dark=True, bg_bytes=bg_bytes)
+    draw = ImageDraw.Draw(canvas)
+
+    draw.rectangle((0, 0, W, 18), fill=HEX_ACCENT)
+    draw.rectangle((0, 0, 360, 18), fill=HEX_PRIMARY_MID)
+    _paste_logo_badge(canvas, logo_bytes, x=W - 188, y=48, size=128, with_backing=True)
+    _draw_pill(
+        draw,
+        x=68,
+        y=62,
+        text=spec.card_kicker or "RIESINGER APOTHEKEN",
+        fill=HEX_ACCENT,
+        text_color=HEX_WHITE,
+        font_size=24,
+        pad_x=24,
+        pad_y=11,
+    )
+
+    hl_font, hl_lines, hl_lh = _fit_text_block(
+        draw,
+        spec.card_headline,
+        max_width=W - 290,
+        max_height=260,
+        start_size=56,
+        min_size=36,
+        bold=True,
+        line_spacing=1.18,
+    )
+    cy = 156
+    for ln in hl_lines:
+        draw.text((68, cy), ln, font=hl_font, fill=HEX_WHITE)
+        cy += hl_lh
+
+    panel_top = max(cy + 34, 380)
+    draw.rounded_rectangle(
+        (68, panel_top, W - 68, H - 150),
+        radius=30,
+        fill=(255, 255, 255, 246),
+    )
+    excerpt = (spec.summary or "").strip()
+    if len(excerpt) > 320:
+        excerpt = excerpt[:316].rsplit(" ", 1)[0].rstrip(" ,.;:") + "…"
+    sf, s_lines, s_lh = _fit_text_block(
+        draw,
+        excerpt or spec.card_headline,
+        max_width=W - 216,
+        max_height=H - panel_top - 220,
+        start_size=32,
+        min_size=22,
+        line_spacing=1.32,
+    )
+    sy = panel_top + 48
+    for ln in s_lines:
+        draw.text((108, sy), ln, font=sf, fill=HEX_PRIMARY_DARK)
+        sy += s_lh
+
+    _draw_pill(
+        draw,
+        x=68,
+        y=H - 118,
+        text=spec.cta_label or "MEHR ERFAHREN",
+        fill=HEX_ACCENT,
+        text_color=HEX_WHITE,
+        font_size=24,
+        pad_x=28,
+        pad_y=12,
+    )
+    ft_font = _load_font(22, bold=True)
+    draw.text(
+        (360, H - 98),
+        f"riesinger24.de  ·  {_branches_short_line()}",
+        font=ft_font,
+        fill=(226, 232, 240),
+    )
+
+    buf = io.BytesIO()
+    canvas.convert("RGB").save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def render_google_post_markdown(article: NewsArticleInput, spec: GoogleBusinessPostSpec) -> str:
+    cta_url = spec.cta_url or article.article_url or f"https://riesinger24.de/news/{article.slug}"
+    return (
+        f"# Google-Unternehmensprofil-Beitrag: {article.title}\n\n"
+        f"**Quelle:** {cta_url}  \n"
+        f"**Bild:** `google_card.png` (1200×900 px, 4:3)  \n"
+        f"**CTA-Button:** `{spec.cta_label}` → {cta_url}  \n"
+        f"**Status:** Entwurf — vor Veröffentlichung fachlich & HWG-seitig prüfen.\n\n"
+        f"## Beitragstext (zum Kopieren / Direkt-Upload)\n\n{spec.summary}\n"
+    )
+
+
 def render_short_script_markdown(
     article: NewsArticleInput,
     spec: ShortVideoSpec,
@@ -994,6 +1103,7 @@ def render_short_script_markdown(
     voice_mode: str,
     duration_seconds: float,
     scene_durations: list[float],
+    renderer: str = "local-ffmpeg",
 ) -> str:
     tags = " ".join(spec.hashtags)
     rows = []
@@ -1005,9 +1115,9 @@ def render_short_script_markdown(
     return (
         f"# Short-Video-Skript (Reels / Shorts): {spec.video_title}\n\n"
         f"**Artikel:** {article.title}  \n"
-        f"**Datei:** `short_video.mp4` (1080×1920, H.264/AAC, {duration_seconds:.1f} s)  \n"
+        f"**Datei:** `short_video.mp4` (1080×1920, H.264/AAC, {duration_seconds:.1f} s, Renderer: `{renderer}`)  \n"
         f"**Voiceover:** `short_voiceover.wav` (`{tts_model}`, Modus: `{voice_mode}`)  \n"
-        f"**Untertitel:** `short_subtitles.srt` & eingebrannt im Video  \n"
+        f"**Untertitel:** `short_subtitles.srt`  \n"
         f"**Status:** Entwurf — vor Veröffentlichung fachlich prüfen.\n\n"
         f"## Szenenplan\n\n"
         f"| # | Typ | Dauer | On-Screen-Titel | Stichpunkte | Sprechertext |\n"
@@ -1282,7 +1392,12 @@ async def fetch_brand_assets(nc: NextcloudClient) -> tuple[bytes | None, bytes |
     return logo_bytes, bg_bytes
 
 
-async def fetch_voice_reference_wav_b64(nc: NextcloudClient, voice_dir: str) -> tuple[str | None, str]:
+async def fetch_voice_reference_wav_b64(
+    nc: NextcloudClient,
+    voice_dir: str,
+    *,
+    media_renderer: Any | None = None,
+) -> tuple[str | None, str]:
     """Look for Sebastian's uploaded voice sample in Nextcloud and normalize it for OpenMOSS cloning."""
     clean_dir = voice_dir.strip().strip("/")
     for fname in VOICE_SAMPLE_CANDIDATES:
@@ -1292,6 +1407,12 @@ async def fetch_voice_reference_wav_b64(nc: NextcloudClient, voice_dir: str) -> 
                 raw = await nc.download_bytes(path)
                 if len(raw) > 2000:
                     ext = Path(fname).suffix.lower() or ".wav"
+                    if media_renderer is not None and media_renderer.is_configured():
+                        try:
+                            ref_b64 = await media_renderer.normalize_voice_sample(raw, fname)
+                            return ref_b64, path
+                        except Exception as exc:
+                            logger.warning("Remote voice normalization failed (%s); falling back locally.", exc)
                     ref_b64 = convert_audio_to_reference_wav_b64(raw, ext=ext)
                     return ref_b64, path
         except Exception as exc:

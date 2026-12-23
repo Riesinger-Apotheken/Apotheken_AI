@@ -48,6 +48,26 @@ class Settings(BaseSettings):
     content_scaffolds_nc_path: str = "KI-Workspace/02_Master-Vorlagen/Content-Scaffolds"
     voice_sample_nc_path: str = "KI-Workspace/02_Master-Vorlagen/Stimmprobe"
     content_packs_nc_dir: str = "KI-Workspace/01_KI-Review-Staging/Content-Pakete"
+    social_archive_nc_dir: str = "KI-Workspace/30_Social-Media-Archiv"
+
+    # Heavy media rendering service (HyperFrames + FFmpeg on pve-intern)
+    media_renderer_url: str = ""
+    media_renderer_api_key: str = ""
+
+    # Optional social publisher credentials (all optional; manual/archive works without them)
+    meta_page_access_token: str = ""
+    meta_fb_page_id: str = ""
+    meta_ig_user_id: str = ""
+    meta_graph_api_version: str = "v21.0"
+    google_gbp_account_id: str = ""
+    google_gbp_location_ids: str = ""
+    google_gbp_access_token: str = ""
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    youtube_refresh_token: str = ""
+    tiktok_access_token: str = ""
+    social_publish_webhook_url: str = ""
+    social_publish_webhook_token: str = ""
 
     # Orchestrator auth, concurrency & job retention
     orchestrator_api_key: str = ""

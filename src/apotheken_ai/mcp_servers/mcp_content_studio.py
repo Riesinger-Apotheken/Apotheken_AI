@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
 import json
 import logging
@@ -8,11 +9,13 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from apotheken_ai.clients.media_renderer import MediaRendererClient
 from apotheken_ai.clients.pool import get_router, get_staff_nc
 from apotheken_ai.config import get_settings
 from apotheken_ai.mcp_servers.mcp_nextcloud import slugify
 from apotheken_ai.orchestrator.workflows.content_pack_schemas import (
     FacebookPackSpec,
+    GoogleBusinessPostSpec,
     InstagramPackSpec,
     NewsArticleInput,
     ShortVideoSpec,
@@ -26,6 +29,8 @@ from apotheken_ai.templates.social_scaffolds import (
     fetch_voice_reference_wav_b64,
     render_facebook_card_png,
     render_facebook_post_markdown,
+    render_google_card_png,
+    render_google_post_markdown,
     render_instagram_carousel_pngs,
     render_instagram_post_markdown,
     render_short_scene_pngs,
@@ -115,6 +120,28 @@ async def render_facebook_post_impl(
     return {"base_dir": base, "card_path": card_path, "markdown_path": md_path, "files": [card_path, md_path]}
 
 
+async def render_google_post_impl(
+    article: NewsArticleInput,
+    spec: GoogleBusinessPostSpec,
+    *,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    nc = get_staff_nc()
+    base = _pack_base_dir(article, target_dir)
+    logo_bytes, bg_bytes = await fetch_brand_assets(nc)
+    card_bytes = await asyncio.to_thread(
+        render_google_card_png,
+        spec,
+        logo_bytes=logo_bytes,
+        bg_bytes=bg_bytes,
+    )
+    card_path = f"{base}/google_card.png"
+    await nc.upload_bytes(card_path, card_bytes, content_type="image/png")
+    md_path = f"{base}/google_business_post.md"
+    await nc.upload_markdown(md_path, render_google_post_markdown(article, spec))
+    return {"base_dir": base, "card_path": card_path, "markdown_path": md_path, "files": [card_path, md_path]}
+
+
 async def render_short_video_impl(
     article: NewsArticleInput,
     spec: ShortVideoSpec,
@@ -124,6 +151,7 @@ async def render_short_video_impl(
     cfg = get_settings()
     nc = get_staff_nc()
     router = get_router()
+    media_renderer = MediaRendererClient(cfg)
     base = _pack_base_dir(article, target_dir)
 
     logo_bytes, bg_bytes = await fetch_brand_assets(nc)
@@ -134,7 +162,11 @@ async def render_short_video_impl(
         bg_bytes=bg_bytes,
     )
 
-    ref_wav_b64, sample_path = await fetch_voice_reference_wav_b64(nc, cfg.voice_sample_nc_path)
+    ref_wav_b64, sample_path = await fetch_voice_reference_wav_b64(
+        nc,
+        cfg.voice_sample_nc_path,
+        media_renderer=media_renderer,
+    )
     voice_mode = f"cloned ({sample_path})" if ref_wav_b64 else "voice_design (default)"
     tts_model_used = ""
     scene_wavs: list[bytes | None] = []
@@ -154,7 +186,31 @@ async def render_short_video_impl(
             logger.warning("Short scene %d TTS failed (%s); using silent segment.", idx, exc)
             scene_wavs.append(None)
 
-    composed = await asyncio.to_thread(compose_short_video, scene_pngs, scene_wavs, spec.scenes)
+    renderer_used = "local-ffmpeg"
+    if media_renderer.is_configured():
+        hf_scenes = []
+        for sc, (_, png_bytes), wav_bytes in zip(spec.scenes, scene_pngs, scene_wavs):
+            hf_scenes.append(
+                {
+                    "scene_type": sc.scene_type,
+                    "badge": sc.badge,
+                    "on_screen_title": sc.on_screen_title,
+                    "on_screen_bullets": sc.on_screen_bullets,
+                    "spoken_text": sc.spoken_text,
+                    "wav_b64": base64.b64encode(wav_bytes).decode("ascii") if wav_bytes else "",
+                    "fallback_png_b64": base64.b64encode(png_bytes).decode("ascii"),
+                }
+            )
+        composed = await media_renderer.render_hyperframes_short(
+            title=spec.video_title or article.title,
+            scenes=hf_scenes,
+            logo_bytes=logo_bytes,
+            bg_bytes=bg_bytes,
+            fps=30,
+        )
+        renderer_used = str(composed.get("renderer") or "hyperframes")
+    else:
+        composed = await asyncio.to_thread(compose_short_video, scene_pngs, scene_wavs, spec.scenes)
 
     uploaded: list[str] = []
     mp4_path = f"{base}/short_video.mp4"
@@ -173,6 +229,7 @@ async def render_short_video_impl(
             voice_mode=voice_mode,
             duration_seconds=composed["duration_seconds"],
             scene_durations=composed["scene_durations"],
+            renderer=renderer_used,
         ),
     )
     uploaded.extend([mp4_path, wav_path, srt_path, md_path])
@@ -192,6 +249,7 @@ async def render_short_video_impl(
         "has_audio": composed["has_audio"],
         "tts_model": tts_model_used or "silent-fallback",
         "voice_mode": voice_mode,
+        "renderer": renderer_used,
         "files": uploaded,
     }
 
@@ -273,6 +331,18 @@ async def render_facebook_post(
     article = NewsArticleInput.model_validate(json.loads(article_json))
     spec = FacebookPackSpec.model_validate(json.loads(spec_json))
     return await render_facebook_post_impl(article, spec, target_dir=target_dir)
+
+
+@mcp.tool()
+async def render_google_post(
+    article_json: str,
+    spec_json: str,
+    target_dir: str = "",
+) -> dict[str, Any]:
+    """Render 1200x900 branded Google Business Profile update PNG + post Markdown into Nextcloud."""
+    article = NewsArticleInput.model_validate(json.loads(article_json))
+    spec = GoogleBusinessPostSpec.model_validate(json.loads(spec_json))
+    return await render_google_post_impl(article, spec, target_dir=target_dir)
 
 
 @mcp.tool()

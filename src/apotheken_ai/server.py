@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+import re
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from apotheken_ai.clients.media_renderer import MediaRendererClient
 from apotheken_ai.clients.pool import close_pools, get_router, get_staff_nc, init_pools
 from apotheken_ai.config import Settings, get_settings
 from apotheken_ai.mcp_servers.mcp_admin_docs import mcp as mcp_admin_docs
@@ -25,6 +27,13 @@ from apotheken_ai.mcp_servers.mcp_brain_rag import (
 from apotheken_ai.mcp_servers.mcp_content_studio import mcp as mcp_content_studio
 from apotheken_ai.mcp_servers.mcp_nextcloud import mcp as mcp_nextcloud
 from apotheken_ai.mcp_servers.mcp_presentations import mcp as mcp_presentations
+from apotheken_ai.mcp_servers.mcp_social_publisher import (
+    mcp as mcp_social_publisher,
+    social_delete_asset_impl,
+    social_publish_asset_impl,
+    social_publisher_status_impl,
+    social_upload_custom_asset_impl,
+)
 from apotheken_ai.orchestrator.jobs import (
     create_job,
     init_job_store_and_recover,
@@ -85,6 +94,18 @@ def _resolve_bearer_roles(token: str, settings: Settings) -> list[str] | None:
     return None
 
 
+_WEBSITE_ALLOWED_POST_PATHS = (
+    "/api/public/website-chat",
+    "/api/public/website-chat/stream",
+    "/api/public/website-news/draft",
+    "/api/public/website-news/content-pack",
+    "/api/public/website-news/content-upload",
+    "/api/public/website-news/content-publish",
+    "/api/public/website-news/content-delete",
+)
+_WEBSITE_CONTENT_PACK_GET_RE = re.compile(r"^/api/public/website-news/content-pack/[0-9a-f]{12}$")
+
+
 class BearerAuthMiddleware:
     """Pure ASGI Bearer auth protecting all /api/* and /mcp/* routes (leaving only GET /health public)."""
 
@@ -125,22 +146,19 @@ class BearerAuthMiddleware:
         token = auth.removeprefix("Bearer ").strip()
         website_key = (settings.orchestrator_website_api_key or "").strip()
         if website_key and hmac.compare_digest(token, website_key):
-            if (
-                path
-                not in (
-                    "/api/public/website-chat",
-                    "/api/public/website-chat/stream",
-                    "/api/public/website-news/draft",
-                    "/api/public/website-news/content-pack",
+            allowed = (
+                (method == "POST" and path in _WEBSITE_ALLOWED_POST_PATHS)
+                or (
+                    method == "GET"
+                    and (path == "/api/public/website-news/social-status" or _WEBSITE_CONTENT_PACK_GET_RE.match(path))
                 )
-                or method != "POST"
-            ):
+            )
+            if not allowed:
                 resp = JSONResponse(
                     {
                         "detail": (
-                            "Website public token is restricted to POST /api/public/website-chat, "
-                            "/api/public/website-chat/stream, /api/public/website-news/draft, "
-                            "and /api/public/website-news/content-pack"
+                            "Website public token is restricted to /api/public/website-chat* "
+                            "and /api/public/website-news/* endpoints"
                         )
                     },
                     status_code=403,
@@ -175,7 +193,14 @@ _mcp_security = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
     allowed_hosts=["127.0.0.1:*", "localhost:*", "10.0.30.10:*", "pve-agent:*"],
 )
-_mcp_servers = (mcp_nextcloud, mcp_brain_rag, mcp_presentations, mcp_admin_docs, mcp_content_studio)
+_mcp_servers = (
+    mcp_nextcloud,
+    mcp_brain_rag,
+    mcp_presentations,
+    mcp_admin_docs,
+    mcp_content_studio,
+    mcp_social_publisher,
+)
 _mcp_apps = {
     "/mcp/nextcloud": mcp_nextcloud.streamable_http_app(
         stateless_http=True, transport_security=_mcp_security
@@ -190,6 +215,9 @@ _mcp_apps = {
         stateless_http=True, transport_security=_mcp_security
     ),
     "/mcp/content-studio": mcp_content_studio.streamable_http_app(
+        stateless_http=True, transport_security=_mcp_security
+    ),
+    "/mcp/social-publisher": mcp_social_publisher.streamable_http_app(
         stateless_http=True, transport_security=_mcp_security
     ),
 }
@@ -321,6 +349,34 @@ class WebsiteNewsContentPackRequest(BaseModel):
     article_url: str = ""
     status: str = "Draft"
     trigger_source: str = "manual"
+    custom_prompt: str = Field(default="", max_length=1500)
+    channels: list[str] = Field(
+        default_factory=lambda: ["instagram", "facebook", "google", "short_video", "staff_training"]
+    )
+
+
+class WebsiteSocialUploadRequest(BaseModel):
+    slug: str = Field(min_length=1, max_length=120)
+    channel: str = Field(default="custom", max_length=40)
+    filename: str = Field(min_length=1, max_length=200)
+    content_b64: str = Field(min_length=1)
+    title: str = Field(default="", max_length=200)
+    caption: str = Field(default="", max_length=4000)
+    content_type: str = Field(default="", max_length=120)
+
+
+class WebsiteSocialPublishRequest(BaseModel):
+    platform: str = Field(min_length=1, max_length=40)
+    nc_path: str = Field(min_length=1, max_length=500)
+    slug: str = Field(min_length=1, max_length=120)
+    title: str = Field(default="", max_length=200)
+    caption: str = Field(default="", max_length=4000)
+    article_url: str = Field(default="", max_length=500)
+    mark_manual: bool = False
+
+
+class WebsiteSocialDeleteRequest(BaseModel):
+    nc_path: str = Field(min_length=1, max_length=500)
 
 
 @fastapi_app.get("/health")
@@ -350,6 +406,15 @@ async def health() -> dict[str, Any]:
     except Exception:
         qdrant_ok = False
 
+    mr_client = MediaRendererClient(get_settings())
+    media_renderer_status = "unconfigured"
+    if mr_client.is_configured():
+        try:
+            mr_info = await mr_client.ping()
+            media_renderer_status = "ok" if mr_info.get("status") == "ok" else "error"
+        except Exception:
+            media_renderer_status = "error"
+
     overall = "ok" if (lemonade_ok and nextcloud_ok and qdrant_ok) else "degraded"
     return {
         "status": overall,
@@ -357,6 +422,7 @@ async def health() -> dict[str, Any]:
         "lemonade_models_loaded": lemonade_info.get("all_models_loaded", []),
         "nextcloud": "ok" if nextcloud_ok else "error",
         "qdrant": "ok" if qdrant_ok else "error",
+        "media_renderer": media_renderer_status,
         "gemini_configured": bool(get_settings().gemini_api_key),
         "agents": [a.id for a in list_agents()],
     }
@@ -533,6 +599,79 @@ async def api_public_website_news_content_pack(req: WebsiteNewsContentPackReques
     job = create_job("content_pack", dict(raw_payload))
     asyncio.create_task(run_content_pack_job(job, raw_params=raw_payload))
     return {"job_id": job.job_id, "status": job.status}
+
+
+@fastapi_app.get("/api/public/website-news/content-pack/{job_id}")
+async def api_public_website_news_content_pack_status(job_id: str) -> dict[str, Any]:
+    try:
+        job = load_job(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if job is None or job.kind != "content_pack":
+        raise HTTPException(status_code=404, detail=f"Content-pack job not found: {job_id}")
+    return {
+        "job_id": job.job_id,
+        "status": job.status,
+        "error": job.error,
+        "result": job.result,
+        "logs": (job.logs or [])[-5:],
+    }
+
+
+@fastapi_app.post("/api/public/website-news/content-upload")
+async def api_public_website_news_content_upload(req: WebsiteSocialUploadRequest) -> dict[str, Any]:
+    try:
+        return await social_upload_custom_asset_impl(
+            slug=req.slug,
+            channel=req.channel,
+            filename=req.filename,
+            content_b64=req.content_b64,
+            title=req.title,
+            caption=req.caption,
+            content_type=req.content_type,
+        )
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Social custom upload failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Upload error: {exc}") from exc
+
+
+@fastapi_app.post("/api/public/website-news/content-publish")
+async def api_public_website_news_content_publish(req: WebsiteSocialPublishRequest) -> dict[str, Any]:
+    try:
+        return await social_publish_asset_impl(
+            platform=req.platform,
+            nc_path=req.nc_path,
+            slug=req.slug,
+            title=req.title,
+            caption=req.caption,
+            article_url=req.article_url,
+            mark_manual=req.mark_manual,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Social publish failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Publish error: {exc}") from exc
+
+
+@fastapi_app.post("/api/public/website-news/content-delete")
+async def api_public_website_news_content_delete(req: WebsiteSocialDeleteRequest) -> dict[str, Any]:
+    try:
+        return await social_delete_asset_impl(req.nc_path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Social delete failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Delete error: {exc}") from exc
+
+
+@fastapi_app.get("/api/public/website-news/social-status")
+async def api_public_website_news_social_status() -> dict[str, Any]:
+    return await social_publisher_status_impl()
 
 
 for _mount_path, _sub_app in _mcp_apps.items():

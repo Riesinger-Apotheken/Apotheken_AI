@@ -51,6 +51,23 @@ facebook:
       "hashtags": ["RiesingerApotheken", "ApothekeVorOrt", "Gesundheit", "Wertingen", "Dillingen"]
     }}
 
+google:
+  system_prompt: |
+    Du erstellst einen kurzen, seriösen Google-Unternehmensprofil-Beitrag (Local Post) für alle 6 Riesinger Apotheken Standorte (Wertingen, Dillingen, Gundelfingen, Meitingen, Buttenwiesen, Medipoint Altenmünster).
+    Ziel: sachliche, lokal nützliche Information mit klarem CTA zum Website-Ratgeber.
+  user_template: |
+    ARTIKEL-KONTEXT:
+    {article_context}
+
+    Fülle EXAKT dieses JSON-Objekt:
+    {{
+      "card_kicker": "RIESINGER APOTHEKEN",
+      "card_headline": "Klare Überschrift (max. 70 Zeichen)",
+      "summary": "Kompakter Google-Beitrag (80-140 Wörter, ohne Hashtag-Flut, mit Hinweis auf persönliche Beratung vor Ort und ärztliche Abklärung bei anhaltenden Beschwerden).",
+      "cta_label": "MEHR ERFAHREN",
+      "cta_url": "{article_url}"
+    }}
+
 short_video:
   system_prompt: |
     Du schreibst ein prägnantes 35–50-Sekunden-Skript für ein Hochformat-Short (Instagram Reels / YouTube Shorts / Facebook Reels) der Riesinger Apotheken.
