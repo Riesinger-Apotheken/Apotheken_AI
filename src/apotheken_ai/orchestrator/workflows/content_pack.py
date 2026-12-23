@@ -313,8 +313,8 @@ async def generate_content_pack_for_article(
     _log(f"Rendere Hochformat-Short inkl. TTS & Untertitel (Modell: {short_model})...")
     short_out = await render_short_video_impl(article, short_spec, target_dir=base_dir)
 
-    _log("4/4 Erzeuge Mitarbeiter-Schulungsskript (lokales LLM)...")
-    tr_spec, tr_model = await _gen_channel("staff_training", StaffTrainingScriptSpec, _fallback_training, 2200)
+    _log("4/4 Erzeuge internes Team-Schulungsskript (lokales LLM)...")
+    tr_spec, tr_model = await _gen_channel("staff_training", StaffTrainingScriptSpec, _fallback_training, 3600)
     _log(f"Rendere Schulungsskript (.md), Handout (.docx) & Folien (.pptx) (Modell: {tr_model})...")
     tr_out = await render_staff_training_pack_impl(article, tr_spec, target_dir=base_dir)
 

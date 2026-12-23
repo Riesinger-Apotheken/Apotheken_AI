@@ -13,7 +13,7 @@ from typing import Any
 from docx import Document as DocxDocument
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Cm, Pt, RGBColor as DocxRGB
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 from apotheken_ai.clients.nextcloud import NextcloudClient
 from apotheken_ai.orchestrator.workflows.content_pack_schemas import (
@@ -265,12 +265,13 @@ def _make_canvas(
             left = (nw - width) // 2
             top = (nh - height) // 2
             bg = bg.crop((left, top, left + width, top + height))
+            bg = bg.filter(ImageFilter.GaussianBlur(radius=20))
             if dark:
                 bg = ImageEnhance.Brightness(bg).enhance(0.28)
-                overlay = Image.new("RGBA", (width, height), (*HEX_PRIMARY_DARK, 195))
+                overlay = Image.new("RGBA", (width, height), (*HEX_PRIMARY_DARK, 236))
             else:
                 bg = ImageEnhance.Brightness(bg).enhance(1.06)
-                overlay = Image.new("RGBA", (width, height), (246, 249, 251, 224))
+                overlay = Image.new("RGBA", (width, height), (246, 249, 251, 244))
             canvas = Image.alpha_composite(bg, overlay)
         except Exception as exc:
             logger.debug("Brand background fallback: %s", exc)
@@ -842,7 +843,7 @@ def build_subtitles(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Default,Liberation Sans,46,&H00FFFFFF,&H000000FF,&H00082F3A,&H99082F3A,"
+        "Style: Default,Liberation Sans,46,&H00FFFFFF,&H000000FF,&H003A2F08,&H993A2F08,"
         "-1,0,0,0,100,100,0,0,3,14,0,2,90,140,300,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"

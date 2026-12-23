@@ -133,6 +133,7 @@ def test_renderers_produce_exact_dimensions_and_valid_files():
     assert "00:00:00,000 -->" in srt
     assert "Dialogue: 0," in ass
     assert "MarginV" in ass
+    assert "&H003A2F08" in ass
 
     tr_spec = StaffTrainingScriptSpec(
         title="Team-Briefing: Vitamin D",
