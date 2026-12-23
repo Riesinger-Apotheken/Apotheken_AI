@@ -73,8 +73,17 @@ echo "Updating $REPO_DIR from ${LOCAL:0:7} to ${REMOTE:0:7}..."
 run_as_ubuntu git -C "$REPO_DIR" merge --ff-only "origin/$BRANCH"
 
 if grep -qE '^(pyproject\.toml|uv\.lock)$' <<< "$CHANGED_FILES"; then
-  echo "Dependencies changed; running uv sync --frozen..."
-  if ! run_as_ubuntu "$UV_BIN" sync --frozen --directory "$REPO_DIR"; then
+  echo "Dependencies changed; running uv sync --frozen --extra dev..."
+  if ! run_as_ubuntu "$UV_BIN" sync --frozen --extra dev --directory "$REPO_DIR"; then
+    echo "uv sync failed; rolling back to ${LOCAL:0:7}..." >&2
+    run_as_ubuntu git -C "$REPO_DIR" reset --hard "$LOCAL"
+    exit 1
+  fi
+fi
+
+if [[ ! -x "$PYTEST_BIN" ]]; then
+  echo "pytest missing; restoring dev extra via uv sync --frozen --extra dev..."
+  if ! run_as_ubuntu "$UV_BIN" sync --frozen --extra dev --directory "$REPO_DIR"; then
     echo "uv sync failed; rolling back to ${LOCAL:0:7}..." >&2
     run_as_ubuntu git -C "$REPO_DIR" reset --hard "$LOCAL"
     exit 1
