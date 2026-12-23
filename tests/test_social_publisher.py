@@ -297,19 +297,27 @@ async def test_render_short_video_falls_back_locally_when_remote_times_out():
 
 
 def test_website_bearer_allowlist_for_social_routes():
+    from apotheken_ai.orchestrator.jobs import JobRecord
+
     cfg = _cfg()
     tc = TestClient(srv.app)
-    fake_job = MagicMock()
-    fake_job.job_id = "abcdef123456"
-    fake_job.kind = "content_pack"
-    fake_job.status = "completed"
-    fake_job.error = None
-    fake_job.result = {"base_dir": "KI-Workspace/01_KI-Review-Staging/Content-Pakete/x"}
-    fake_job.logs = ["done"]
+    fake_job = JobRecord(
+        job_id="abcdef123456",
+        job_type="content_pack",
+        status="completed",
+        created_at="2026-12-23T00:00:00+00:00",
+        updated_at="2026-12-23T00:00:01+00:00",
+        result={"base_dir": "KI-Workspace/01_KI-Review-Staging/Content-Pakete/x"},
+        logs=["done"],
+    )
 
-    other_job = MagicMock()
-    other_job.job_id = "111111222222"
-    other_job.kind = "hr_doc"
+    other_job = JobRecord(
+        job_id="111111222222",
+        job_type="hr_doc",
+        status="completed",
+        created_at="2026-12-23T00:00:00+00:00",
+        updated_at="2026-12-23T00:00:01+00:00",
+    )
 
     with (
         patch("apotheken_ai.server.get_settings", return_value=cfg),
